@@ -1,0 +1,24 @@
+[package]
+name = "murlocs-and-mana-companion"
+version = "0.1.0"
+description = "Tray-first companion transmitter for Murlocs & Mana (PackTCG)"
+edition = "2021"
+
+[lib]
+name = "murlocs_and_mana_companion_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-shell = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+notify = "6"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["time"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

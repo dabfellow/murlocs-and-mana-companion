@@ -1,0 +1,243 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: radial-gradient(circle at 20% 0%, #2a1d12 0%, #16100a 75%);
+  color: #f6ecd8;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tray-shell {
+  width: 360px;
+  min-height: 460px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tray-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(215, 170, 76, 0.25);
+}
+
+.tray-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tray-avatar {
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
+  border: 2px solid #eab348;
+  background: #2b1d12;
+  object-fit: cover;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.4);
+}
+
+.tray-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #fbd47a;
+  line-height: 1.2;
+}
+
+.tray-sub {
+  font-size: 11px;
+  color: #bfa886;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+}
+
+.card-box {
+  background: linear-gradient(180deg, #251b13 0%, #1d140e 100%);
+  border: 1px solid rgba(215, 170, 76, 0.28);
+  border-radius: 12px;
+  padding: 10px 12px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+}
+
+.card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.card-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #e6c684;
+}
+
+.mini-btn {
+  background: #332417;
+  color: #fbd47a;
+  border: 1px solid rgba(215, 170, 76, 0.4);
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mini-btn:hover {
+  background: #422f1e;
+}
+
+.path-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  margin-top: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.stat-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(16, 11, 7, 0.65);
+  border: 1px solid rgba(215, 170, 76, 0.16);
+  border-radius: 10px;
+  padding: 6px 8px;
+}
+
+.stat-pill img {
+  width: 20px;
+  height: 20px;
+}
+
+.stat-val {
+  font-size: 13px;
+  font-weight: 700;
+  color: #fbd47a;
+  line-height: 1.1;
+}
+
+.stat-lbl {
+  font-size: 10px;
+  color: #bfa886;
+}
+
+.log-box {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px dashed rgba(215, 170, 76, 0.18);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 10px;
+  color: #a69072;
+  line-height: 1.45;
+}
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: #efe2ca;
+  cursor: pointer;
+}
+
+.switch {
+  position: relative;
+  width: 34px;
+  height: 19px;
+  border-radius: 999px;
+  background: #3b2d20;
+  border: 1px solid rgba(215, 170, 76, 0.35);
+  transition: background 0.18s ease;
+  flex-shrink: 0;
+}
+
+.switch.on {
+  background: #d4962a;
+}
+
+.switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: #fff7e6;
+  transition: transform 0.18s ease;
+}
+
+.switch.on .switch-knob {
+  transform: translateX(15px);
+}
+
+.footer-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: auto;
+}
+
+.btn-primary {
+  flex: 1;
+  background: linear-gradient(180deg, #f0be59 0%, #c98a22 100%);
+  color: #211408;
+  font-weight: 700;
+  font-size: 12px;
+  border: none;
+  border-radius: 10px;
+  padding: 9px 12px;
+  cursor: pointer;
+  box-shadow: 0 3px 10px rgba(201, 138, 34, 0.3);
+}
+
+.btn-primary:hover {
+  filter: brightness(1.06);
+}
+
+.btn-secondary {
+  flex: 1;
+  background: #2b1f15;
+  color: #fbd47a;
+  font-weight: 600;
+  font-size: 12px;
+  border: 1px solid rgba(215, 170, 76, 0.45);
+  border-radius: 10px;
+  padding: 9px 12px;
+  cursor: pointer;
+}
+
+.btn-secondary:hover {
+  background: #38281b;
+}

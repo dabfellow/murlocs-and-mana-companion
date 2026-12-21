@@ -1,0 +1,45 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Murlocs & Mana Companion",
+  "version": "0.1.0",
+  "identifier": "com.murlocsandmana.companion",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Murlocs & Mana Companion",
+        "width": 360,
+        "height": 460,
+        "resizable": false,
+        "maximizable": false,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/icon.png",
+      "icons/icon.ico"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEZDQTU4QzFCRTU2QzMzMDIKUldRQ00yemxHNHlsL0graStCK3p0ek5iakxDMENYcW1wNzlXVHhBcHlubi9MT2ZYYmZtQXpJWVoK",
+      "endpoints": [
+        "https://github.com/dabfellow/murlocs-and-mana-companion/releases/latest/download/latest.json"
+      ]
+    }
+  }
+}
