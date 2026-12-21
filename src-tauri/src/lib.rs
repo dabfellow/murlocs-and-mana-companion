@@ -140,6 +140,15 @@ fn push_log(shared: &mut Shared, line: impl Into<String>) {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct SnapshotIntegrity {
+    save_tampered: bool,
+    lua_hash: Option<String>,
+    lua_file_count: Option<usize>,
+    addon_version: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SnapshotUpload {
     discord_handle: String,
     tcg_level: i64,
@@ -153,6 +162,7 @@ struct SnapshotUpload {
     wanted: Vec<String>,
     for_trade_ids: Vec<i64>,
     seal: Option<String>,
+    integrity: SnapshotIntegrity,
     synced_at: String,
 }
 
@@ -345,6 +355,10 @@ async fn run_sync(shared_arc: SharedState) -> AppStatus {
 
     let slab_count = parsed.special_copies.len();
     let wanted_count = parsed.wanted.len();
+    let addon_integrity_hash = addon_path
+        .as_deref()
+        .and_then(addon_updater::compute_addon_lua_hash);
+    let installed_addon_version = addon_path.as_deref().and_then(read_toc_version);
     let payload = SnapshotUpload {
         discord_handle: handle,
         tcg_level: parsed.tcg_level,
@@ -358,6 +372,12 @@ async fn run_sync(shared_arc: SharedState) -> AppStatus {
         wanted: parsed.wanted,
         for_trade_ids: Vec::new(),
         seal: parsed.seal,
+        integrity: SnapshotIntegrity {
+            save_tampered: parsed.save_tampered,
+            lua_hash: addon_integrity_hash.as_ref().map(|(h, _)| h.clone()),
+            lua_file_count: addon_integrity_hash.as_ref().map(|(_, n)| *n),
+            addon_version: installed_addon_version,
+        },
         synced_at: "just now".into(),
     };
 
@@ -440,6 +460,18 @@ async fn run_sync(shared_arc: SharedState) -> AppStatus {
                 match wow_paths::write_companion_sync_lua(dir, &sync_back) {
                     Ok(_) => push_log(&mut s, "Updated PackTCG/Data/CompanionSync.lua"),
                     Err(e) => push_log(&mut s, format!("Write sync lua failed: {e}")),
+                }
+            }
+            if let Some(trust) = &sync_back.trust {
+                if trust.status == "flagged" {
+                    let reasons = if trust.flags.is_empty() {
+                        "unspecified".to_string()
+                    } else {
+                        trust.flags.join(", ")
+                    };
+                    push_log(&mut s, format!("Trust check: flagged ({reasons})"));
+                } else {
+                    push_log(&mut s, "Trust check: verified.");
                 }
             }
             s.status.last_synced_at = Some(sync_back.synced_at);

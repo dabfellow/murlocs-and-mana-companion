@@ -35,6 +35,7 @@ pub struct ParsedSavedVars {
     pub special_copies: Vec<SpecialCopy>,
     pub wanted: Vec<String>,
     pub seal: Option<String>,
+    pub save_tampered: bool,
 }
 
 struct Parser<'a> {
@@ -248,6 +249,7 @@ pub fn parse_pack_tcg_db(contents: &str) -> Result<ParsedSavedVars, String> {
     let coins = get_i64(obj, "coins", 0);
     let dust = get_i64(obj, "dust", 0);
     let seal = obj.get("_seal").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let save_tampered = obj.get("_tampered").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let mut record = BattleRecord::default();
     if let Some(rec) = obj.get("record").and_then(|v| v.as_object()) {
@@ -315,6 +317,7 @@ pub fn parse_pack_tcg_db(contents: &str) -> Result<ParsedSavedVars, String> {
         special_copies,
         wanted,
         seal,
+        save_tampered,
     })
 }
 

@@ -27,6 +27,14 @@ pub struct MatchmakingQueueEntry {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TrustStatus {
+    pub status: String,
+    #[serde(default)]
+    pub flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CompanionSyncPayload {
     pub version: i64,
     pub synced_at: String,
@@ -37,6 +45,8 @@ pub struct CompanionSyncPayload {
     pub certified_slabs: HashMap<String, CertifiedSlab>,
     #[serde(default)]
     pub matchmaking_queue: Vec<MatchmakingQueueEntry>,
+    #[serde(default)]
+    pub trust: Option<TrustStatus>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

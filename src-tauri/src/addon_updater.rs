@@ -1,7 +1,54 @@
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
+
+/// Compute a deterministic SHA-256 fingerprint over all `.lua` files in `addon_dir`,
+/// excluding `Data/CompanionSync.lua` (which the companion itself rewrites).
+pub fn compute_addon_lua_hash(addon_dir: &Path) -> Option<(String, usize)> {
+    fn collect_lua(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_lua(&path, root, out);
+            } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lua")) {
+                let Ok(rel) = path.strip_prefix(root) else { continue };
+                let norm = rel.to_string_lossy().replace('\\', "/");
+                if norm.eq_ignore_ascii_case("Data/CompanionSync.lua") {
+                    continue;
+                }
+                out.push((norm, path));
+            }
+        }
+    }
+
+    if !addon_dir.exists() {
+        return None;
+    }
+    let mut files = Vec::new();
+    collect_lua(addon_dir, addon_dir, &mut files);
+    if files.is_empty() {
+        return None;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256::new();
+    for (norm, path) in &files {
+        let Ok(bytes) = fs::read(path) else { continue };
+        hasher.update(norm.as_bytes());
+        hasher.update(b"\0");
+        // Normalize CRLF -> LF so Windows/Unix line endings produce the same hash.
+        for chunk in bytes.split(|&b| b == b'\r') {
+            hasher.update(chunk);
+        }
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    let hex = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    Some((hex, files.len()))
+}
 
 /// Compare dotted version strings (e.g. "0.4.1" vs "0.4.2" or "v0.4.2").
 pub fn is_newer_version(installed: &str, candidate: &str) -> bool {
