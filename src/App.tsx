@@ -26,16 +26,16 @@ interface AppStatus {
 
 const DEFAULT_STATUS: AppStatus = {
   discordHandle: "Local Collector",
-  state: "synced",
+  state: "paused",
   savedVarsPath: "C:\\Program Files (x86)\\World of Warcraft\\_forever_\\WTF\\Account\\SavedVariables\\PackTCG.lua",
   addonPath: "C:\\Program Files (x86)\\World of Warcraft\\_forever_\\Interface\\AddOns\\PackTCG",
-  lastSyncedAt: "2m ago",
-  slabCount: 14,
-  wantedCount: 3,
+  lastSyncedAt: null,
+  slabCount: 0,
+  wantedCount: 0,
   autoSyncOnReload: true,
   autoUpdateAddon: true,
   notifyAlerts: true,
-  portalUrl: "http://localhost:3000",
+  portalUrl: "https://dabfellow.party/mnm",
   logs: ["Detected SavedVariables\\PackTCG.lua", "Updated CompanionSync.lua"],
 };
 
@@ -54,7 +54,7 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [handleInput, setHandleInput] = useState(DEFAULT_STATUS.discordHandle);
   const [portalInput, setPortalInput] = useState(DEFAULT_STATUS.portalUrl);
-  const [tokenInput, setTokenInput] = useState("");
+
   const [connError, setConnError] = useState<string | null>(null);
   const [duelFormat, setDuelFormat] = useState("standard");
 
@@ -122,7 +122,7 @@ export default function App() {
       const updated = await invoke<AppStatus>("set_connection", {
         discordHandle: handleInput,
         portalUrl: portalInput,
-        syncToken: tokenInput.trim() ? tokenInput.trim() : null,
+        syncToken: null,
       });
       setStatus(updated);
       setShowSettings(false);
@@ -213,27 +213,21 @@ export default function App() {
         <div className="card-box" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
           <div className="card-top">
             <span className="card-label">Account &amp; Portal</span>
-            {status.syncTokenSet && <span style={{ fontSize: 10, color: "#86efac" }}>Token saved</span>}
+            {status.syncTokenSet && <span style={{ fontSize: 10, color: "#86efac" }}>Account key saved</span>}
           </div>
           <input
             value={handleInput}
             onChange={(e) => setHandleInput(e.target.value)}
-            placeholder="Collector handle (e.g. kip#4242)"
+            placeholder="Public collector name"
             style={{ background: "#1b140e", border: "1px solid #4a3520", borderRadius: 6, padding: "5px 8px", color: "#f6ebd4", fontSize: 12 }}
           />
           <input
             value={portalInput}
             onChange={(e) => setPortalInput(e.target.value)}
-            placeholder="http://localhost:3000"
+            placeholder="https://dabfellow.party/mnm"
             style={{ background: "#1b140e", border: "1px solid #4a3520", borderRadius: 6, padding: "5px 8px", color: "#f6ebd4", fontSize: 12 }}
           />
-          <input
-            type="password"
-            value={tokenInput}
-            onChange={(e) => setTokenInput(e.target.value)}
-            placeholder="Optional sync token"
-            style={{ background: "#1b140e", border: "1px solid #4a3520", borderRadius: 6, padding: "5px 8px", color: "#f6ebd4", fontSize: 12 }}
-          />
+          <p style={{fontSize:11}}>Your account is created automatically on your first sync. Keep this installation to retain access. Your chosen collector name is public.</p>
           {connError && <div style={{ color: "#fca5a5", fontSize: 11 }}>{connError}</div>}
           <button onClick={saveConnection} className="btn-primary" style={{ padding: "6px 10px", fontSize: 12 }}>
             Save Connection
@@ -352,13 +346,15 @@ export default function App() {
         </button>
       </div>
 
+      {!status.syncTokenSet && <p style={{fontSize:11}}>Sync publishes your card collection, collector name, trades and battle stats to the public Tavern. Your account key stays on this PC.</p>}
+      {connError && !showSettings && <p style={{color:"#fca5a5",fontSize:11}}>{connError}</p>}
       {/* 5. Footer */}
       <div className="footer-actions">
         <button onClick={syncNow} disabled={busy} className="btn-primary">
-          {busy ? "Syncing..." : "Sync Now"}
+          {busy ? "Syncing..." : status.syncTokenSet ? "Sync Now" : "Create account & sync publicly"}
         </button>
         <button
-          onClick={() => invoke("open_portal").catch(() => window.open(status.portalUrl, "_blank"))}
+          onClick={() => invoke("open_portal").catch(e => setConnError(String(e)))}
           className="btn-secondary"
         >
           Open Web Portal

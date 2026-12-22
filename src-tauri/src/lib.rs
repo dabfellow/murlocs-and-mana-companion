@@ -28,7 +28,7 @@ impl Default for PersistedConfig {
     fn default() -> Self {
         Self {
             discord_handle: "Local Collector".into(),
-            portal_url: "http://localhost:3000".into(),
+            portal_url: "https://dabfellow.party/mnm".into(),
             sync_token: None,
             auto_sync_on_reload: true,
             auto_update_addon: true,
@@ -37,6 +37,10 @@ impl Default for PersistedConfig {
     }
 }
 
+fn valid_token(t: &str) -> bool { t.len()==64 && t.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) }
+fn account_id(t: &str) -> String { use sha2::{Digest,Sha256}; let h=format!("{:x}",Sha256::digest(t.as_bytes())); format!("collector-{}",&h[..30]) }
+fn new_token() -> Result<String,String> { let mut bytes=[0u8;32]; getrandom::getrandom(&mut bytes).map_err(|_|"Unable to generate secure account key.".to_string())?; Ok(bytes.iter().map(|b|format!("{:02x}",b)).collect()) }
+fn trusted_portal(url:&str)->bool { url.trim_end_matches('/')=="https://dabfellow.party/mnm" || (cfg!(debug_assertions) && url.trim_end_matches('/')=="http://127.0.0.1:4179/mnm") }
 fn config_path() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         if !appdata.trim().is_empty() {
@@ -151,6 +155,7 @@ struct SnapshotIntegrity {
 #[serde(rename_all = "camelCase")]
 struct SnapshotUpload {
     discord_handle: String,
+    character_name: String,
     tcg_level: i64,
     tcg_xp: i64,
     coins: i64,
@@ -312,9 +317,12 @@ async fn check_and_maybe_update_app(
     Ok(shared_arc.lock().unwrap().status.clone())
 }
 
-async fn run_sync(shared_arc: SharedState) -> AppStatus {
-    let (sv_path, addon_path, portal_url, handle, sync_token, auto_update) = {
+async fn run_sync(shared_arc: SharedState, manual: bool) -> AppStatus {
+    let (sv_path, addon_path, portal_url, display_name, mut sync_token, auto_update) = {
         let mut s = shared_arc.lock().unwrap();
+        if s.status.state=="syncing" { return s.status.clone(); }
+        if !trusted_portal(&s.status.portal_url) { s.status.state="paused".into(); push_log(&mut s,"Use the official Tavern portal."); return s.status.clone(); }
+        if !manual && !s.sync_token.as_deref().is_some_and(valid_token) { s.status.state="paused".into(); return s.status.clone(); }
         s.status.state = "syncing".into();
         (
             s.saved_vars.clone(),
@@ -353,6 +361,16 @@ async fn run_sync(shared_arc: SharedState) -> AppStatus {
         }
     };
 
+    if !sync_token.as_deref().is_some_and(valid_token) {
+        let mut s=shared_arc.lock().unwrap();
+        let token=match new_token(){Ok(t)=>t,Err(e)=>{s.status.state="paused".into();push_log(&mut s,e);return s.status.clone();}};
+        s.sync_token=Some(token.clone());
+        s.status.sync_token_set=true;
+        s.persist();
+        if load_config_from(&config_path()).sync_token.as_deref()!=Some(token.as_str()) {s.sync_token=None;s.status.sync_token_set=false;s.status.state="paused".into();push_log(&mut s,"Cannot save account key; sync cancelled.");return s.status.clone();}
+        sync_token=Some(token);
+    }
+    let handle=account_id(sync_token.as_deref().unwrap());
     let slab_count = parsed.special_copies.len();
     let wanted_count = parsed.wanted.len();
     let addon_integrity_hash = addon_path
@@ -361,6 +379,7 @@ async fn run_sync(shared_arc: SharedState) -> AppStatus {
     let installed_addon_version = addon_path.as_deref().and_then(read_toc_version);
     let payload = SnapshotUpload {
         discord_handle: handle,
+        character_name: display_name,
         tcg_level: parsed.tcg_level,
         tcg_xp: parsed.tcg_xp,
         coins: parsed.coins,
@@ -381,7 +400,7 @@ async fn run_sync(shared_arc: SharedState) -> AppStatus {
         synced_at: "just now".into(),
     };
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("HTTP client");
     let url = format!("{}/api/sync", portal_url.trim_end_matches('/'));
     let mut req = client.post(&url).json(&payload);
     if let Some(tok) = sync_token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -509,7 +528,7 @@ fn detect_paths(state: State<'_, SharedState>) -> AppStatus {
     s.status.saved_vars_path = sv.as_ref().map(|p| p.display().to_string());
     s.status.addon_path = addon.as_ref().map(|p| p.display().to_string());
     s.status.addon_version = addon.as_deref().and_then(read_toc_version);
-    s.status.state = if s.saved_vars.is_some() { "synced".into() } else { "needs_path".into() };
+    s.status.state = if s.saved_vars.is_some() { "paused".into() } else { "needs_path".into() };
     push_log(&mut s, "Re-scanned WoW installation folders.");
     s.status.clone()
 }
@@ -537,22 +556,17 @@ fn set_connection(
     sync_token: Option<String>,
 ) -> Result<AppStatus, String> {
     let handle = discord_handle.trim().to_string();
-    if handle.is_empty() {
+    if handle.is_empty() || handle.len()>40 || handle.chars().any(char::is_control) {
         return Err("Collector handle cannot be empty.".into());
     }
     let url = portal_url.trim().trim_end_matches('/').to_string();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("Portal URL must start with http:// or https://".into());
-    }
-    let clean_token = sync_token
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
-
-    let mut s = state.lock().unwrap();
-    s.status.discord_handle = handle;
-    s.status.portal_url = url.clone();
-    s.sync_token = clean_token.clone();
-    s.status.sync_token_set = clean_token.is_some();
+    if !trusted_portal(&url) { return Err("Use the official Tavern portal.".into()); }
+    let mut s=state.lock().unwrap();
+    if s.status.state=="syncing" { return Err("Wait for sync to finish.".into()); }
+    if sync_token.is_some() { return Err("Account keys are managed by Companion.".into()); }
+    if url!=s.status.portal_url && s.sync_token.as_deref().is_some_and(valid_token) { return Err("Cannot move an existing account to another portal.".into()); }
+    s.status.discord_handle=handle;
+    s.status.portal_url=url.clone();
     s.persist();
     push_log(&mut s, format!("Updated portal target to {url}"));
     Ok(s.status.clone())
@@ -581,7 +595,7 @@ async fn install_app_update(app: AppHandle, state: State<'_, SharedState>) -> Re
 
 #[tauri::command]
 async fn sync_now(state: State<'_, SharedState>) -> Result<AppStatus, String> {
-    Ok(run_sync(state.inner().clone()).await)
+    Ok(run_sync(state.inner().clone(),true).await)
 }
 
 #[tauri::command]
@@ -591,19 +605,23 @@ async fn toggle_duel_queue(
     class_name: String,
     character_name: Option<String>,
 ) -> Result<AppStatus, String> {
-    let (currently_queued, handle, portal_url) = {
+    let (currently_queued, handle, portal_url, sync_token) = {
         let s = state.lock().unwrap();
         (
             s.status.in_duel_queue,
-            s.status.discord_handle.clone(),
+            s.sync_token.as_deref().filter(|t|valid_token(t)).map(account_id).ok_or("Sync your account first.")?,
             s.status.portal_url.clone(),
+            s.sync_token.clone(),
         )
     };
-    let client = reqwest::Client::new();
+    if !trusted_portal(&portal_url){return Err("Use the official Tavern portal.".into());}
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().map_err(|e|e.to_string())?;
     let base = portal_url.trim_end_matches('/');
     if currently_queued {
-        let url = format!("{base}/api/matchmaking?handle={handle}");
-        let resp = client.delete(&url).send().await.map_err(|e| e.to_string())?;
+        let url = format!("{base}/api/matchmaking");
+        let mut req = client.delete(&url).query(&[("handle", &handle)]);
+        if let Some(tok) = sync_token.as_deref().map(str::trim).filter(|t| !t.is_empty()) { req = req.bearer_auth(tok); }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
             return Err(format!("Portal returned HTTP {}", resp.status().as_u16()));
         }
@@ -623,10 +641,9 @@ async fn toggle_duel_queue(
             "format": format,
             "note": "Queued via Desktop Companion"
         });
-        let resp = client
-            .post(format!("{base}/api/matchmaking"))
-            .json(&body)
-            .send()
+        let mut req = client.post(format!("{base}/api/matchmaking")).json(&body);
+        if let Some(tok) = sync_token.as_deref().map(str::trim).filter(|t| !t.is_empty()) { req = req.bearer_auth(tok); }
+        let resp = req.send()
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
@@ -641,18 +658,29 @@ async fn toggle_duel_queue(
 }
 
 #[tauri::command]
-fn open_portal(app: AppHandle, state: State<'_, SharedState>) -> Result<(), String> {
-    let url = state.lock().unwrap().status.portal_url.clone();
-    app.shell().open(url, None).map_err(|e| e.to_string())
+async fn open_portal(app: AppHandle,state: State<'_, SharedState>) -> Result<(),String> {
+    let (url,token)={let s=state.lock().unwrap();(s.status.portal_url.clone(),s.sync_token.clone())};
+    if !trusted_portal(&url){return Err("Use the official Tavern portal.".into());}
+    let base=url.trim_end_matches('/');
+    let target=if let Some(t)=token.filter(|t|valid_token(t)) {
+        let h=account_id(&t);
+        let client=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().map_err(|e|e.to_string())?;
+        let response=client.post(format!("{base}/api/account/pair")).bearer_auth(t).json(&serde_json::json!({"handle":h})).send().await.map_err(|e|e.to_string())?;
+        if !response.status().is_success(){return Err("Sync your collection before opening your account.".into());}
+        let value:serde_json::Value=response.json().await.map_err(|e|e.to_string())?;
+        let code=value["code"].as_str().filter(|c|valid_token(c)).ok_or("Invalid sign-in code.")?;
+        format!("{base}/#pair={code}")
+    } else {format!("{base}/")};
+    app.shell().open(target,None).map_err(|e|e.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let cfg = load_config_from(&config_path());
     let (sv, addon) = wow_paths::detect_wow_paths();
-    let initial_state = if sv.is_some() { "synced" } else { "needs_path" };
+    let initial_state = if sv.is_some() { "paused" } else { "needs_path" };
     let addon_version = addon.as_deref().and_then(read_toc_version);
-    let sync_token_set = cfg.sync_token.as_deref().map(str::trim).is_some_and(|t| !t.is_empty());
+    let sync_token_set = cfg.sync_token.as_deref().is_some_and(valid_token);
     let shared = Arc::new(Mutex::new(Shared {
         status: AppStatus {
             discord_handle: cfg.discord_handle.clone(),
@@ -726,7 +754,7 @@ pub fn run() {
                                     if auto {
                                         let st_run = st.clone();
                                         tauri::async_runtime::spawn(async move {
-                                            let _ = run_sync(st_run).await;
+                                            let _ = run_sync(st_run,false).await;
                                         });
                                     }
                                 }
@@ -768,6 +796,10 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn account_keys_are_unique_and_stable() {
+        let a=new_token().unwrap();let b=new_token().unwrap();assert!(valid_token(&a));assert_ne!(a,b);assert_ne!(account_id(&a),account_id(&b));assert_eq!(account_id(&a),account_id(&a));assert_eq!(account_id(&"a".repeat(64)),"collector-ffe054fe7ae0cb6dc65c3af9b61d52");
+    }
     #[test]
     fn reads_toc_version() {
         let dir = std::env::temp_dir().join("packtcg_toc_test");
