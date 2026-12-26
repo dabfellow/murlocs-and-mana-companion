@@ -8,69 +8,124 @@ interface AppStatus {
   addonPath: string | null;
   addonVersion?: string | null;
   latestAddonVersion?: string | null;
-  addonDownloadUrl?: string | null;
   appVersion?: string;
   latestAppVersion?: string | null;
   lastSyncedAt: string | null;
-  slabCount: number;
-  wantedCount: number;
+  tcgLevel?: number | null;
   autoSyncOnReload: boolean;
   autoUpdateAddon: boolean;
   notifyAlerts: boolean;
+  startWithWindows: boolean;
+  autoUpdateApp: boolean;
   portalUrl: string;
   syncTokenSet?: boolean;
-  inDuelQueue?: boolean;
-  duelFormat?: string;
-  logs: string[];
 }
 
 const DEFAULT_STATUS: AppStatus = {
   discordHandle: "Local Collector",
   state: "paused",
-  savedVarsPath: "C:\\Program Files (x86)\\World of Warcraft\\_forever_\\WTF\\Account\\SavedVariables\\PackTCG.lua",
-  addonPath: "C:\\Program Files (x86)\\World of Warcraft\\_forever_\\Interface\\AddOns\\PackTCG",
+  savedVarsPath: null,
+  addonPath: null,
   lastSyncedAt: null,
-  slabCount: 0,
-  wantedCount: 0,
   autoSyncOnReload: true,
   autoUpdateAddon: true,
   notifyAlerts: true,
+  startWithWindows: false,
+  autoUpdateApp: true,
   portalUrl: "https://dabfellow.party/mnm",
-  logs: ["Detected SavedVariables\\PackTCG.lua", "Updated CompanionSync.lua"],
 };
+
+/** The same moment as Season.LAUNCH in the addon. */
+const LAUNCH = Date.UTC(2027, 0, 1);
 
 const PILL: Record<AppStatus["state"], { label: string; bg: string; fg: string; dot: string }> = {
   synced: { label: "Synced", bg: "#173c22", fg: "#86efac", dot: "#4ade80" },
   syncing: { label: "Syncing", bg: "#422c0c", fg: "#fcd34d", dot: "#fbbf24" },
-  paused: { label: "Paused", bg: "#2e2722", fg: "#e7e5e4", dot: "#a8a29e" },
-  needs_path: { label: "Path Needed", bg: "#451a1a", fg: "#fca5a5", dot: "#f87171" },
+  paused: { label: "Ready", bg: "#2e2722", fg: "#e7e5e4", dot: "#a8a29e" },
+  needs_path: { label: "Setup", bg: "#451a1a", fg: "#fca5a5", dot: "#f87171" },
 };
+
+/** Same ranks as the addon (Core/Leveling.lua): a new one every ten levels. */
+const RANKS = [
+  "Spawnling",
+  "Puddle Splasher",
+  "Fishmonger",
+  "Mrrgl Raider",
+  "Deep Oracle",
+  "Big Mrgl",
+  "Lord of the Murlocs",
+];
+
+function rankOf(level: number) {
+  const i = Math.max(0, Math.min(RANKS.length - 1, Math.floor(level / 10)));
+  return { name: RANKS[i], art: `/assets/level_badge_${Math.max(1, Math.min(60, Math.floor(level)))}.png` };
+}
+
+function isNewerVersion(installed: string, candidate: string): boolean {
+  const parse = (s: string) =>
+    s
+      .trim()
+      .replace(/^[vV]/, "")
+      .split(/[.\-+]/)
+      .filter((p) => /^\d+$/.test(p))
+      .map((p) => Number(p));
+  const a = parse(installed);
+  const b = parse(candidate);
+  if (a.length === 0 || b.length === 0) return installed.trim() !== candidate.trim();
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    if (bv !== av) return bv > av;
+  }
+  return false;
+}
+
+function formatLastSynced(value: string | null, tick: number): string {
+  void tick;
+  if (!value) return "Not synced yet";
+  if (value.toLowerCase() === "just now") return "Last synced just now";
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return `Last synced ${value}`;
+  const sec = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+  if (sec < 10) return "Last synced just now";
+  if (sec < 60) return `Last synced ${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `Last synced ${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `Last synced ${hr}h ago`;
+  const days = Math.floor(hr / 24);
+  return `Last synced ${days}d ago`;
+}
 
 export default function App() {
   const [status, setStatus] = useState<AppStatus>(DEFAULT_STATUS);
   const [busy, setBusy] = useState(false);
+  const [checkingApp, setCheckingApp] = useState(false);
   const [updatingAddon, setUpdatingAddon] = useState(false);
   const [updatingApp, setUpdatingApp] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [handleInput, setHandleInput] = useState(DEFAULT_STATUS.discordHandle);
-  const [portalInput, setPortalInput] = useState(DEFAULT_STATUS.portalUrl);
-
   const [connError, setConnError] = useState<string | null>(null);
-  const [duelFormat, setDuelFormat] = useState("standard");
+  const [tick, setTick] = useState(0);
 
   const refresh = async () => {
     try {
       const next = await invoke<AppStatus>("get_status");
       setStatus(next);
     } catch {
-      // Browser preview uses friendly defaults
+      // Browser preview
     }
   };
 
   useEffect(() => {
     refresh();
     const timer = setInterval(refresh, 4000);
-    return () => clearInterval(timer);
+    const clock = setInterval(() => setTick((t) => t + 1), 15000);
+    return () => {
+      clearInterval(timer);
+      clearInterval(clock);
+    };
   }, []);
 
   const togglePref = async (key: "autoSyncOnReload" | "autoUpdateAddon" | "notifyAlerts") => {
@@ -88,13 +143,50 @@ export default function App() {
     }
   };
 
-  const syncNow = async () => {
-    setBusy(true);
+  const toggleStartWithWindows = async () => {
+    const nextVal = !status.startWithWindows;
+    setStatus((s) => ({ ...s, startWithWindows: nextVal }));
     try {
-      const updated = await invoke<AppStatus>("sync_now");
+      const updated = await invoke<AppStatus>("set_start_with_windows", { enabled: nextVal });
+      setStatus(updated);
+    } catch (e) {
+      setStatus((s) => ({ ...s, startWithWindows: !nextVal }));
+      setConnError(typeof e === "string" ? e : "Could not update startup setting");
+    }
+  };
+
+  const toggleAutoUpdateApp = async () => {
+    const nextVal = !status.autoUpdateApp;
+    setStatus((s) => ({ ...s, autoUpdateApp: nextVal }));
+    try {
+      const updated = await invoke<AppStatus>("set_auto_update_app", { enabled: nextVal });
       setStatus(updated);
     } catch {
       // Browser preview
+    }
+  };
+
+  const checkAppUpdate = async () => {
+    setCheckingApp(true);
+    setConnError(null);
+    try {
+      const updated = await invoke<AppStatus>("check_app_update");
+      setStatus(updated);
+    } catch (e) {
+      setConnError(typeof e === "string" ? e : "Update check failed");
+    } finally {
+      setCheckingApp(false);
+    }
+  };
+
+  const syncNow = async () => {
+    setBusy(true);
+    setConnError(null);
+    try {
+      const updated = await invoke<AppStatus>("sync_now");
+      setStatus(updated);
+    } catch (e) {
+      setConnError(typeof e === "string" ? e : "Sync failed");
     } finally {
       setBusy(false);
     }
@@ -111,42 +203,33 @@ export default function App() {
 
   const openSettings = () => {
     setHandleInput(status.discordHandle);
-    setPortalInput(status.portalUrl);
     setConnError(null);
     setShowSettings((v) => !v);
   };
 
-  const saveConnection = async () => {
+  const saveName = async () => {
     setConnError(null);
     try {
       const updated = await invoke<AppStatus>("set_connection", {
         discordHandle: handleInput,
-        portalUrl: portalInput,
+        portalUrl: status.portalUrl,
         syncToken: null,
       });
       setStatus(updated);
       setShowSettings(false);
     } catch (e) {
-      setConnError(typeof e === "string" ? e : "Failed to save connection");
-    }
-  };
-
-  const checkUpdate = async () => {
-    try {
-      const updated = await invoke<AppStatus>("check_addon_update");
-      setStatus(updated);
-    } catch {
-      // Browser preview / offline
+      setConnError(typeof e === "string" ? e : "Failed to save name");
     }
   };
 
   const installAddonUpdate = async () => {
     setUpdatingAddon(true);
+    setConnError(null);
     try {
       const updated = await invoke<AppStatus>("install_addon_update");
       setStatus(updated);
-    } catch {
-      // Logged in status.logs
+    } catch (e) {
+      setConnError(typeof e === "string" ? e : "Addon update failed");
     } finally {
       setUpdatingAddon(false);
     }
@@ -154,212 +237,199 @@ export default function App() {
 
   const installAppUpdate = async () => {
     setUpdatingApp(true);
+    setConnError(null);
     try {
       const updated = await invoke<AppStatus>("install_app_update");
       setStatus(updated);
-    } catch {
-      // Logged in status.logs
+    } catch (e) {
+      setConnError(typeof e === "string" ? e : "Companion update failed");
     } finally {
       setUpdatingApp(false);
     }
   };
 
+  const hasAddonUpdate =
+    Boolean(status.latestAddonVersion) &&
+    Boolean(status.addonVersion) &&
+    isNewerVersion(status.addonVersion!, status.latestAddonVersion!);
+
   const hasAppUpdate =
     Boolean(status.latestAppVersion) &&
     Boolean(status.appVersion) &&
-    status.latestAppVersion !== status.appVersion;
-
-  const toggleDuelQueue = async () => {
-    try {
-      const updated = await invoke<AppStatus>("toggle_duel_queue", {
-        format: duelFormat,
-        className: "WARRIOR",
-        characterName: status.discordHandle,
-      });
-      setStatus(updated);
-    } catch {
-      // Browser preview / offline
-    }
-  };
+    isNewerVersion(status.appVersion!, status.latestAppVersion!);
 
   const pill = PILL[status.state];
+  const rank = status.tcgLevel ? rankOf(status.tcgLevel) : null;
 
   return (
     <div className="tray-shell">
-      {/* 1. Header */}
-      <div className="tray-header">
+      {/* Header */}
+      <header className="tray-header">
         <div className="tray-brand">
-          <img src="/assets/pack_mascot.png" alt="Murloc Mascot" className="tray-avatar" />
-          <div>
+          <img src="/assets/pack_mascot.png" alt="" className="tray-avatar" />
+          <div className="tray-brand-text">
             <div className="tray-title">Murlocs &amp; Mana</div>
             <div className="tray-sub">
               {status.discordHandle}
-              {status.appVersion ? ` · app v${status.appVersion}` : ""}
+              {status.appVersion ? ` · v${status.appVersion}` : ""}
             </div>
           </div>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <button onClick={openSettings} className="mini-btn" title="Account & Portal Settings">
-            {showSettings ? "Close" : "Settings"}
+        <div className="tray-header-right">
+          <button onClick={openSettings} className="icon-btn" title="Settings" aria-label="Settings">
+            {showSettings ? "✕" : "⚙"}
           </button>
           <span className="status-pill" style={{ background: pill.bg, color: pill.fg }}>
             <span className="status-dot" style={{ background: pill.dot }} />
             {pill.label}
           </span>
         </div>
-      </div>
+      </header>
 
-      {showSettings && (
-        <div className="card-box" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <div className="card-top">
-            <span className="card-label">Account &amp; Portal</span>
-            {status.syncTokenSet && <span style={{ fontSize: 10, color: "#86efac" }}>Account key saved</span>}
+      {/* Addon update banner (only shown on main screen) */}
+      {hasAddonUpdate && !showSettings && (
+        <div className="update-stack">
+          <div className="update-banner addon">
+            <span>Addon v{status.latestAddonVersion} ready</span>
+            <button onClick={installAddonUpdate} disabled={updatingAddon} className="mini-btn accent">
+              {updatingAddon ? "Updating…" : "Update"}
+            </button>
           </div>
-          <input
-            value={handleInput}
-            onChange={(e) => setHandleInput(e.target.value)}
-            placeholder="Public collector name"
-            style={{ background: "#1b140e", border: "1px solid #4a3520", borderRadius: 6, padding: "5px 8px", color: "#f6ebd4", fontSize: 12 }}
-          />
-          <input
-            value={portalInput}
-            onChange={(e) => setPortalInput(e.target.value)}
-            placeholder="https://dabfellow.party/mnm"
-            style={{ background: "#1b140e", border: "1px solid #4a3520", borderRadius: 6, padding: "5px 8px", color: "#f6ebd4", fontSize: 12 }}
-          />
-          <p style={{fontSize:11}}>Your account is created automatically on your first sync. Keep this installation to retain access. Your chosen collector name is public.</p>
-          {connError && <div style={{ color: "#fca5a5", fontSize: 11 }}>{connError}</div>}
-          <button onClick={saveConnection} className="btn-primary" style={{ padding: "6px 10px", fontSize: 12 }}>
-            Save Connection
-          </button>
         </div>
       )}
 
-      {/* 2. WoW Paths */}
-      <div className="card-box">
-        <div className="card-top">
-          <span className="card-label">
-            WoW Connection {status.addonVersion ? `· v${status.addonVersion}` : ""}
-          </span>
-          <div style={{ display: "flex", gap: 6 }}>
-            <button onClick={checkUpdate} className="mini-btn">
-              Check Update
+      {showSettings ? (
+        <section className="card-box settings-box">
+          <div className="card-top">
+            <span className="card-label">Settings</span>
+            {status.syncTokenSet && <span className="ok-tag">Key saved</span>}
+          </div>
+
+          <label className="field-lbl">Collector Name (public)</label>
+          <input
+            className="text-input"
+            value={handleInput}
+            onChange={(e) => setHandleInput(e.target.value)}
+            placeholder="Collector name"
+          />
+
+          <div className="settings-toggles">
+            <div className="toggle-row" onClick={() => togglePref("notifyAlerts")}>
+              <span>Mail &amp; wanted alerts</span>
+              <div className={`switch ${status.notifyAlerts ? "on" : ""}`}>
+                <div className="switch-knob" />
+              </div>
+            </div>
+            <div className="toggle-row" onClick={toggleStartWithWindows}>
+              <span>Start with Windows</span>
+              <div className={`switch ${status.startWithWindows ? "on" : ""}`}>
+                <div className="switch-knob" />
+              </div>
+            </div>
+            <div className="toggle-row" onClick={toggleAutoUpdateApp}>
+              <span>Auto-update Companion</span>
+              <div className={`switch ${status.autoUpdateApp ? "on" : ""}`}>
+                <div className="switch-knob" />
+              </div>
+            </div>
+          </div>
+
+          {hasAppUpdate ? (
+            <div className="update-banner app">
+              <span>App v{status.latestAppVersion} ready</span>
+              <button onClick={installAppUpdate} disabled={updatingApp} className="mini-btn accent">
+                {updatingApp ? "Updating…" : "Update"}
+              </button>
+            </div>
+          ) : (
+            <button onClick={checkAppUpdate} disabled={checkingApp} className="mini-btn check-btn">
+              {checkingApp ? "Checking…" : "Check for Companion update"}
             </button>
+          )}
+
+          {connError && <div className="err-text">{connError}</div>}
+
+          <div className="btn-row">
+            <button onClick={saveName} className="btn-primary">
+              Save
+            </button>
+            <button onClick={() => setShowSettings(false)} className="btn-secondary">
+              Back
+            </button>
+          </div>
+        </section>
+      ) : (
+        <main className="main-stack">
+          {Date.now() < LAUNCH && (
+            <section className="card-box">
+              <div className="season-title">1.0 launches January 1</div>
+              <div className="season-text">Everyone starts fresh. Beta cards and progress will be reset.</div>
+            </section>
+          )}
+
+          {rank && (
+            <section className="card-box rank-box">
+              <img src={rank.art} alt="" />
+              <div>
+                <div className="rank-name">{rank.name}</div>
+                <div className="rank-level">Mrgl Level {status.tcgLevel}</div>
+              </div>
+            </section>
+          )}
+
+          {/* Single-line WoW Links + Rescan */}
+          <section className="card-box link-line">
+            <span className={`link-badge ${status.savedVarsPath ? "ok" : "miss"}`}>
+              <span className="chip-dot" />
+              {status.savedVarsPath ? "Lua linked" : "Lua missing"}
+            </span>
+            <span className={`link-badge ${status.addonPath ? "ok" : "miss"}`}>
+              <span className="chip-dot" />
+              {status.addonPath ? "TCG folder linked" : "Folder missing"}
+            </span>
             <button onClick={detectPaths} className="mini-btn">
-              Re-scan
+              Rescan
             </button>
-          </div>
-        </div>
-        {status.latestAddonVersion && status.addonVersion && status.latestAddonVersion !== status.addonVersion && (
-          <div className="path-row" style={{ color: "#fcd34d", justifyContent: "space-between" }}>
-            <span>★ Addon update: v{status.latestAddonVersion}</span>
-            <button onClick={installAddonUpdate} disabled={updatingAddon} className="mini-btn">
-              {updatingAddon ? "Updating..." : "Update Now"}
-            </button>
-          </div>
-        )}
-        {hasAppUpdate && (
-          <div className="path-row" style={{ color: "#93c5fd", justifyContent: "space-between" }}>
-            <span>↑ Companion update: v{status.latestAppVersion}</span>
-            <button onClick={installAppUpdate} disabled={updatingApp} className="mini-btn">
-              {updatingApp ? "Installing..." : "Restart & Update"}
-            </button>
-          </div>
-        )}
-        <div className="path-row" style={{ color: status.savedVarsPath ? "#86efac" : "#fca5a5" }} title={status.savedVarsPath ?? ""}>
-          <span>{status.savedVarsPath ? "✓" : "!"}</span>
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-            {status.savedVarsPath ? "SavedVariables\\PackTCG.lua linked" : "PackTCG.lua not found"}
-          </span>
-        </div>
-        <div className="path-row" style={{ color: status.addonPath ? "#86efac" : "#fca5a5" }} title={status.addonPath ?? ""}>
-          <span>{status.addonPath ? "✓" : "!"}</span>
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-            {status.addonPath ? "Interface\\AddOns\\PackTCG linked" : "PackTCG addon folder not found"}
-          </span>
-        </div>
-      </div>
+          </section>
 
-      {/* 3. Sync Snapshot */}
-      <div className="card-box">
-        <div className="card-top" style={{ marginBottom: 2 }}>
-          <span className="card-label">Sync Snapshot</span>
-          <span style={{ fontSize: 11, color: "#bfa886" }}>
-            {status.lastSyncedAt ? `Synced ${status.lastSyncedAt}` : "Ready to sync"}
-          </span>
-        </div>
-        <div className="stat-grid">
-          <div className="stat-pill">
-            <img src="/assets/grading.png" alt="" />
-            <div>
-              <div className="stat-val">{status.slabCount}</div>
-              <div className="stat-lbl">Special &amp; Slabs</div>
-            </div>
-          </div>
-          <div className="stat-pill">
-            <img src="/assets/packs.png" alt="" />
-            <div>
-              <div className="stat-val">{status.wantedCount}</div>
-              <div className="stat-lbl">Wanted Cards</div>
-            </div>
-          </div>
-        </div>
-        <div className="log-box">
-          {status.logs.slice(0, 2).map((line, i) => (
-            <div key={i} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              • {line}
-            </div>
-          ))}
-        </div>
-      </div>
+          {/* Simple Last Synced Line */}
+          <section className="card-box last-sync-box">
+            <span className="sync-dot" data-state={status.state} />
+            <span className="sync-text">{formatLastSynced(status.lastSyncedAt, tick)}</span>
+          </section>
 
-      {/* 4. Three Pill Toggles */}
-      <div className="card-box" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        {[
-          { key: "autoSyncOnReload" as const, label: "Auto-sync on /reload", val: status.autoSyncOnReload },
-          { key: "autoUpdateAddon" as const, label: "Auto-update addon & sets", val: status.autoUpdateAddon },
-          { key: "notifyAlerts" as const, label: "Notify on mail / wanted match", val: status.notifyAlerts },
-        ].map((t) => (
-          <div key={t.key} className="toggle-row" onClick={() => togglePref(t.key)}>
-            <span>{t.label}</span>
-            <div className={`switch ${t.val ? "on" : ""}`}>
-              <div className="switch-knob" />
+          {/* Core Toggles */}
+          <section className="card-box toggle-list">
+            <div className="toggle-row" onClick={() => togglePref("autoSyncOnReload")}>
+              <span>Auto-sync on /reload</span>
+              <div className={`switch ${status.autoSyncOnReload ? "on" : ""}`}>
+                <div className="switch-knob" />
+              </div>
             </div>
-          </div>
-        ))}
-      </div>
+            <div className="toggle-row" onClick={() => togglePref("autoUpdateAddon")}>
+              <span>Auto-update addon</span>
+              <div className={`switch ${status.autoUpdateAddon ? "on" : ""}`}>
+                <div className="switch-knob" />
+              </div>
+            </div>
+          </section>
 
-      {/* 4.5 Arena Quick-Queue */}
-      <div className="card-box" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <select
-          value={duelFormat}
-          onChange={(e) => setDuelFormat(e.target.value)}
-          disabled={Boolean(status.inDuelQueue)}
-          style={{ background: "#1b140e", border: "1px solid #4a3520", borderRadius: 6, padding: "4px 6px", color: "#f6ebd4", fontSize: 11 }}
-        >
-          <option value="standard">Standard</option>
-          <option value="card_locked">Card-Locked</option>
-          <option value="sealed">Sealed</option>
-        </select>
-        <button onClick={toggleDuelQueue} className="mini-btn" style={{ flex: 1 }}>
-          {status.inDuelQueue ? "Leave Arena Queue" : "Queue for Duel"}
-        </button>
-      </div>
+          {connError && <div className="err-text">{connError}</div>}
+        </main>
+      )}
 
-      {!status.syncTokenSet && <p style={{fontSize:11}}>Sync publishes your card collection, collector name, trades and battle stats to the public Tavern. Your account key stays on this PC.</p>}
-      {connError && !showSettings && <p style={{color:"#fca5a5",fontSize:11}}>{connError}</p>}
-      {/* 5. Footer */}
-      <div className="footer-actions">
-        <button onClick={syncNow} disabled={busy} className="btn-primary">
-          {busy ? "Syncing..." : status.syncTokenSet ? "Sync Now" : "Create account & sync publicly"}
+      {/* Stacked Footer Buttons */}
+      <footer className="footer-actions">
+        <button onClick={syncNow} disabled={busy} className="btn-primary full">
+          {busy ? "Syncing…" : status.syncTokenSet ? "Sync Now" : "Link & Sync"}
         </button>
         <button
-          onClick={() => invoke("open_portal").catch(e => setConnError(String(e)))}
-          className="btn-secondary"
+          onClick={() => invoke("open_portal").catch((e) => setConnError(String(e)))}
+          className="btn-secondary full"
         >
-          Open Web Portal
+          Web Portal
         </button>
-      </div>
+      </footer>
     </div>
   );
 }

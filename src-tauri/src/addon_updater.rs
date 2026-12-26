@@ -76,6 +76,70 @@ pub fn is_newer_version(installed: &str, candidate: &str) -> bool {
     false
 }
 
+const ALLOWED_ADDON_HOSTS: &[&str] = &["edge.forgecdn.net", "mediafilez.forgecdn.net"];
+// 0.6.0 is 133 MB packed and 301 MB unpacked. Check these before a release grows past them: an app that refuses the
+// download leaves its player on the old addon.
+const MAX_ADDON_ZIP_BYTES: usize = 500 * 1024 * 1024;
+const MAX_ADDON_ENTRIES: usize = 10_000;
+const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Validate that an addon download URL is HTTPS on an approved host with no embedded credentials
+/// and points to a `.zip` file (or localhost in debug builds).
+pub fn is_allowed_addon_url(url: &reqwest::Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let host = url.host_str().unwrap_or("");
+    if url.scheme() == "https"
+        && ALLOWED_ADDON_HOSTS
+            .iter()
+            .any(|allowed| host.eq_ignore_ascii_case(allowed))
+        && url.path().to_ascii_lowercase().ends_with(".zip")
+    {
+        return true;
+    }
+    #[cfg(debug_assertions)]
+    {
+        if url.scheme() == "http" && host == "127.0.0.1" && url.port() == Some(4179) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Build an HTTP client that only follows redirects to approved addon download hosts.
+pub fn build_addon_download_client() -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects while downloading addon update.");
+        }
+        if !is_allowed_addon_url(attempt.url()) {
+            return attempt.error("Blocked redirect to untrusted addon download host.");
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .redirect(policy)
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))
+}
+
+/// Verify optional lowercase hex SHA-256 checksum against downloaded bytes.
+pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid addon checksum format.".into());
+    }
+    let actual = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    if actual != expected {
+        return Err("Addon download checksum mismatch.".into());
+    }
+    Ok(())
+}
+
 /// Resolve a potentially relative download URL against the portal base URL.
 pub fn resolve_download_url(portal_url: &str, download_url: &str) -> String {
     let trimmed = download_url.trim();
@@ -90,8 +154,14 @@ pub fn resolve_download_url(portal_url: &str, download_url: &str) -> String {
 
 /// Extract a PackTCG addon zip safely into `addon_dir`, preserving `Data/CompanionSync.lua`.
 pub fn install_addon_zip_bytes(bytes: &[u8], addon_dir: &Path) -> Result<Option<String>, String> {
+    if bytes.len() > MAX_ADDON_ZIP_BYTES {
+        return Err("Addon zip exceeds maximum allowed size.".into());
+    }
     let cursor = io::Cursor::new(bytes);
     let mut archive = ZipArchive::new(cursor).map_err(|e| format!("Invalid zip archive: {e}"))?;
+    if archive.len() > MAX_ADDON_ENTRIES {
+        return Err("Addon zip contains too many entries.".into());
+    }
 
     // Check whether entries are nested under "PackTCG/" or live at the archive root.
     let mut has_prefixed_toc = false;
@@ -135,6 +205,7 @@ pub fn install_addon_zip_bytes(bytes: &[u8], addon_dir: &Path) -> Result<Option<
     }
     fs::create_dir_all(&staging).map_err(|e| format!("Failed to create staging dir: {e}"))?;
 
+    let mut total_extracted: u64 = 0;
     let extract_result = (|| -> Result<(), String> {
         for i in 0..archive.len() {
             let mut file = archive.by_index(i).map_err(|e| format!("Zip entry error: {e}"))?;
@@ -160,8 +231,16 @@ pub fn install_addon_zip_bytes(bytes: &[u8], addon_dir: &Path) -> Result<Option<
                 if let Some(p) = out_path.parent() {
                     fs::create_dir_all(p).map_err(|e| format!("mkdir failed: {e}"))?;
                 }
+                let remaining = MAX_EXTRACTED_BYTES.saturating_sub(total_extracted);
                 let mut buf = Vec::new();
-                file.read_to_end(&mut buf).map_err(|e| format!("Zip read failed: {e}"))?;
+                file.by_ref()
+                    .take(remaining.saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("Zip read failed: {e}"))?;
+                total_extracted = total_extracted.saturating_add(buf.len() as u64);
+                if total_extracted > MAX_EXTRACTED_BYTES {
+                    return Err("Addon zip extracted size exceeds safety limit.".into());
+                }
                 fs::write(&out_path, &buf).map_err(|e| format!("Write failed: {e}"))?;
             }
         }
@@ -203,23 +282,55 @@ pub fn install_addon_zip_bytes(bytes: &[u8], addon_dir: &Path) -> Result<Option<
 }
 
 pub async fn download_and_install_addon(
-    client: &reqwest::Client,
     portal_url: &str,
     addon_dir: &Path,
     download_url: &str,
+    expected_sha256: Option<&str>,
 ) -> Result<Option<String>, String> {
-    let url = resolve_download_url(portal_url, download_url);
-    let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    let resolved = resolve_download_url(portal_url, download_url);
+    let parsed = reqwest::Url::parse(&resolved).map_err(|_| "Invalid addon download URL.".to_string())?;
+    if !is_allowed_addon_url(&parsed) {
+        return Err("Addon download URL is not on an approved host.".into());
+    }
+    let client = build_addon_download_client()?;
+    let resp = client.get(parsed).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("Download failed (HTTP {})", resp.status().as_u16()));
     }
+    if !is_allowed_addon_url(resp.url()) {
+        return Err("Addon download redirected to an untrusted host.".into());
+    }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_ADDON_ZIP_BYTES as u64 {
+            return Err("Addon zip exceeds maximum allowed size.".into());
+        }
+    }
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if let Some(hash) = expected_sha256.filter(|s| !s.trim().is_empty()) {
+        verify_sha256(&bytes, hash)?;
+    }
     install_addon_zip_bytes(&bytes, addon_dir)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs MNM_RELEASE_ZIP, the packed addon about to be released"]
+    fn installs_the_real_release() {
+        let bytes = fs::read(std::env::var("MNM_RELEASE_ZIP").unwrap()).unwrap();
+        let dir = std::env::temp_dir().join("packtcg_release_test").join("PackTCG");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Data")).unwrap();
+        fs::write(dir.join("PackTCG.toc"), "## Version: 0.5.4\n").unwrap();
+        fs::write(dir.join("Data").join("CompanionSync.lua"), "ns.CompanionSync = {\n\tversion = 7,\n}\n").unwrap();
+        let version = install_addon_zip_bytes(&bytes, &dir).unwrap();
+        let kept = fs::read_to_string(dir.join("Data").join("CompanionSync.lua")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        println!("installed {version:?}");
+        assert!(kept.contains("version = 7"));
+    }
     use std::io::Write;
     use zip::write::SimpleFileOptions;
 
@@ -270,5 +381,36 @@ mod tests {
         let kept = fs::read_to_string(addon_dir.join("Data").join("CompanionSync.lua")).unwrap();
         assert_eq!(kept, "-- keep me\n");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validates_allowed_addon_urls() {
+        assert!(is_allowed_addon_url(
+            &reqwest::Url::parse("https://edge.forgecdn.net/files/10532/390/MurlocsAndMana-0.5.0.zip").unwrap()
+        ));
+        assert!(is_allowed_addon_url(
+            &reqwest::Url::parse("https://mediafilez.forgecdn.net/files/1/2/addon.zip").unwrap()
+        ));
+        assert!(!is_allowed_addon_url(
+            &reqwest::Url::parse("http://edge.forgecdn.net/files/1/2/addon.zip").unwrap()
+        ));
+        assert!(!is_allowed_addon_url(
+            &reqwest::Url::parse("https://evil.example/addon.zip").unwrap()
+        ));
+        assert!(!is_allowed_addon_url(
+            &reqwest::Url::parse("https://user:pass@edge.forgecdn.net/files/1/2/addon.zip").unwrap()
+        ));
+        assert!(!is_allowed_addon_url(
+            &reqwest::Url::parse("https://edge.forgecdn.net/files/1/2/addon.exe").unwrap()
+        ));
+    }
+
+    #[test]
+    fn verifies_sha256_checksum() {
+        let data = b"murlocs";
+        let expected = format!("{:x}", Sha256::digest(data));
+        assert!(verify_sha256(data, &expected).is_ok());
+        assert!(verify_sha256(data, "0".repeat(64).as_str()).is_err());
+        assert!(verify_sha256(data, "not-a-hash").is_err());
     }
 }

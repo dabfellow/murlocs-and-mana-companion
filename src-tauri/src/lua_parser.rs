@@ -8,9 +8,9 @@ pub struct SpecialCopy {
     pub id: i64,
     pub card: String,
     pub variant: Option<String>,
-    pub grade: Option<i64>,
+    pub grade: Option<f64>,
     pub company: Option<String>,
-    pub raw_grade: Option<i64>,
+    pub raw_grade: Option<f64>,
     pub serial: Option<i64>,
 }
 
@@ -22,6 +22,11 @@ pub struct BattleRecord {
     pub draws: i64,
 }
 
+/// This player's own slab sales ("s") and trades ("t") of one card on one day: card, kind, day since 1970, how many.
+pub type MarketEvent = (String, String, i64, i64);
+/// Newest days first when there are more, so a big seller cannot push the upload over the site's size limit.
+const MAX_MARKET_EVENTS: usize = 400;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParsedSavedVars {
@@ -31,9 +36,13 @@ pub struct ParsedSavedVars {
     pub dust: i64,
     pub record: BattleRecord,
     pub achievements_count: usize,
+    pub achievements_done: HashMap<String, i64>,
     pub plain_counts: HashMap<String, i64>,
     pub special_copies: Vec<SpecialCopy>,
     pub wanted: Vec<String>,
+    pub market: Vec<MarketEvent>,
+    /// "live" once 1.0 has started this save afresh; missing on a beta collection.
+    pub season: Option<String>,
     pub seal: Option<String>,
     pub save_tampered: bool,
 }
@@ -248,6 +257,7 @@ pub fn parse_pack_tcg_db(contents: &str) -> Result<ParsedSavedVars, String> {
     let tcg_xp = get_i64(obj, "tcgXp", 0);
     let coins = get_i64(obj, "coins", 0);
     let dust = get_i64(obj, "dust", 0);
+    let season = obj.get("season").and_then(|v| v.as_str()).map(|s| s.to_string());
     let seal = obj.get("_seal").and_then(|v| v.as_str()).map(|s| s.to_string());
     let save_tampered = obj.get("_tampered").and_then(|v| v.as_bool()).unwrap_or(false);
 
@@ -263,6 +273,18 @@ pub fn parse_pack_tcg_db(contents: &str) -> Result<ParsedSavedVars, String> {
         .and_then(|v| v.as_object())
         .map(|m| m.len())
         .unwrap_or(0);
+
+    // Every earned achievement and when, so the website can show the badges
+    let mut achievements_done = HashMap::new();
+    if let Some(done) = obj
+        .get("achievements")
+        .and_then(|v| v.get("done"))
+        .and_then(|v| v.as_object())
+    {
+        for (id, at) in done {
+            achievements_done.insert(id.clone(), at.as_i64().unwrap_or(0));
+        }
+    }
 
     let mut plain_counts = HashMap::new();
     let mut special_copies = Vec::new();
@@ -285,9 +307,9 @@ pub fn parse_pack_tcg_db(contents: &str) -> Result<ParsedSavedVars, String> {
                             id,
                             card: card.to_string(),
                             variant: copy.get("variant").and_then(|x| x.as_str()).map(|s| s.to_string()),
-                            grade: copy.get("grade").and_then(|x| x.as_i64()),
+                            grade: copy.get("grade").and_then(|x| x.as_f64()),
                             company: copy.get("company").and_then(|x| x.as_str()).map(|s| s.to_string()),
-                            raw_grade: copy.get("rawGrade").and_then(|x| x.as_i64()),
+                            raw_grade: copy.get("rawGrade").and_then(|x| x.as_f64()),
                             serial: copy.get("serial").and_then(|x| x.as_i64()),
                         });
                     }
@@ -306,6 +328,27 @@ pub fn parse_pack_tcg_db(contents: &str) -> Result<ParsedSavedVars, String> {
         wanted.sort();
     }
 
+    // The addon marks what other players did with h = true; they report those themselves
+    let mut by_day: HashMap<(String, String, i64), i64> = HashMap::new();
+    if let Some(log) = obj.get("market").and_then(|v| v.get("log")).and_then(|v| v.as_object()) {
+        for e in log.values() {
+            if e.get("h").and_then(|h| h.as_bool()) == Some(true) {
+                continue;
+            }
+            if let (Some(card), Some(kind), Some(at)) = (
+                e.get("c").and_then(|v| v.as_str()),
+                e.get("k").and_then(|v| v.as_str()),
+                e.get("t").and_then(|v| v.as_f64()),
+            ) {
+                let day = (at / 86400.0).floor() as i64;
+                *by_day.entry((card.to_string(), kind.to_string(), day)).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut market: Vec<MarketEvent> = by_day.into_iter().map(|((c, k, d), n)| (c, k, d, n)).collect();
+    market.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.cmp(b)));
+    market.truncate(MAX_MARKET_EVENTS);
+
     Ok(ParsedSavedVars {
         tcg_level,
         tcg_xp,
@@ -313,9 +356,12 @@ pub fn parse_pack_tcg_db(contents: &str) -> Result<ParsedSavedVars, String> {
         dust,
         record,
         achievements_count,
+        achievements_done,
         plain_counts,
         special_copies,
         wanted,
+        market,
+        season,
         seal,
         save_tampered,
     })
@@ -335,11 +381,23 @@ PackTCGDB = {
   ["tcgXp"] = 4500,
   ["_seal"] = "v1:deadbeef",
   ["record"] = { ["wins"] = 9, ["losses"] = 3, ["draws"] = 1 },
+  ["achievements"] = { ["done"] = { ["black_star"] = 1766000000 }, ["stats"] = { ["packs"] = 3 } },
   ["wanted"] = { ["SECRET-01"] = true, ["MC-045"] = true },
+  ["market"] = {
+    ["log"] = {
+      { ["c"] = "ELW-001", ["t"] = 1800000000, ["k"] = "s" }, -- [1]
+      { ["c"] = "ELW-001", ["t"] = 1800000060, ["k"] = "s" }, -- [2]
+      { ["c"] = "ELW-001", ["t"] = 1800000060, ["k"] = "s", ["h"] = true }, -- [3]
+      { ["c"] = "MC-045", ["t"] = 1800090000, ["k"] = "t" }, -- [4]
+    },
+    ["world"] = { [20833] = { ["ELW-001"] = 90 } },
+    ["seq"] = 3,
+  },
   ["collection"] = {
     ["plain"] = { ["ELW-001"] = 2 },
     ["special"] = {
       [42] = { ["card"] = "ONY-028", ["variant"] = "fullart", ["grade"] = 10, ["company"] = "alliance" },
+      [43] = { ["card"] = "ELW-001", ["grade"] = 9.5, ["company"] = "gilded" },
     },
   },
 }
@@ -347,10 +405,21 @@ PackTCGDB = {
         let parsed = parse_pack_tcg_db(sample).expect("parse ok");
         assert_eq!(parsed.coins, 750);
         assert_eq!(parsed.tcg_level, 18);
+        assert_eq!(parsed.season, None);
+        let live = sample.replacen("PackTCGDB = {", "PackTCGDB = {\n  [\"season\"] = \"live\",", 1);
+        assert_eq!(parse_pack_tcg_db(&live).unwrap().season.as_deref(), Some("live"));
         assert_eq!(parsed.record.wins, 9);
+        assert_eq!(parsed.achievements_done.len(), 1);
+        assert_eq!(parsed.achievements_done.get("black_star"), Some(&1766000000));
         assert_eq!(parsed.plain_counts.get("ELW-001"), Some(&2));
-        assert_eq!(parsed.special_copies.len(), 1);
-        assert_eq!(parsed.special_copies[0].grade, Some(10));
+        assert_eq!(parsed.special_copies.len(), 2);
+        let grade_of = |id| parsed.special_copies.iter().find(|c| c.id == id).and_then(|c| c.grade);
+        assert_eq!(grade_of(42), Some(10.0));
+        assert_eq!(grade_of(43), Some(9.5));
         assert_eq!(parsed.wanted, vec!["MC-045", "SECRET-01"]);
+        assert_eq!(
+            parsed.market,
+            vec![("MC-045".into(), "t".into(), 20834, 1), ("ELW-001".into(), "s".into(), 20833, 2)]
+        );
     }
 }

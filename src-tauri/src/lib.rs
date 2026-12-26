@@ -13,6 +13,8 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_shell::ShellExt;
 use tauri_plugin_updater::UpdaterExt;
 
+fn default_true() -> bool { true }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedConfig {
@@ -22,6 +24,10 @@ pub struct PersistedConfig {
     pub auto_sync_on_reload: bool,
     pub auto_update_addon: bool,
     pub notify_alerts: bool,
+    #[serde(default)]
+    pub start_with_windows: bool,
+    #[serde(default = "default_true")]
+    pub auto_update_app: bool,
 }
 
 impl Default for PersistedConfig {
@@ -33,8 +39,42 @@ impl Default for PersistedConfig {
             auto_sync_on_reload: true,
             auto_update_addon: true,
             notify_alerts: true,
+            start_with_windows: false,
+            auto_update_app: true,
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_start_with_windows(enabled: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const VAL_NAME: &str = "MurlocsAndManaCompanion";
+
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe_quoted = format!("\"{}\"", exe.display());
+        let status = std::process::Command::new("reg")
+            .args(["add", RUN_KEY, "/v", VAL_NAME, "/t", "REG_SZ", "/d", &exe_quoted, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("Could not enable Start with Windows.".into());
+        }
+    } else {
+        let _ = std::process::Command::new("reg")
+            .args(["delete", RUN_KEY, "/v", VAL_NAME, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_start_with_windows(_enabled: bool) -> Result<(), String> {
+    Ok(())
 }
 
 fn valid_token(t: &str) -> bool { t.len()==64 && t.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) }
@@ -70,6 +110,12 @@ fn save_config_to(path: &Path, cfg: &PersistedConfig) {
     }
 }
 
+/// The player's Mrgl Level from the save file, for the rank badge in the window.
+fn read_level(saved_vars: &Path) -> Option<i64> {
+    let text = fs::read_to_string(saved_vars).ok()?;
+    lua_parser::parse_pack_tcg_db(&text).ok().map(|p| p.tcg_level)
+}
+
 pub fn read_toc_version(addon_dir: &Path) -> Option<String> {
     let toc = fs::read_to_string(addon_dir.join("PackTCG.toc")).ok()?;
     for line in toc.lines() {
@@ -102,11 +148,14 @@ pub struct AppStatus {
     pub app_version: String,
     pub latest_app_version: Option<String>,
     pub last_synced_at: Option<String>,
+    pub tcg_level: Option<i64>,
     pub slab_count: usize,
     pub wanted_count: usize,
     pub auto_sync_on_reload: bool,
     pub auto_update_addon: bool,
     pub notify_alerts: bool,
+    pub start_with_windows: bool,
+    pub auto_update_app: bool,
     pub portal_url: String,
     pub sync_token_set: bool,
     pub in_duel_queue: bool,
@@ -130,6 +179,8 @@ impl Shared {
             auto_sync_on_reload: self.status.auto_sync_on_reload,
             auto_update_addon: self.status.auto_update_addon,
             notify_alerts: self.status.notify_alerts,
+            start_with_windows: self.status.start_with_windows,
+            auto_update_app: self.status.auto_update_app,
         };
         save_config_to(&config_path(), &cfg);
     }
@@ -162,10 +213,14 @@ struct SnapshotUpload {
     dust: i64,
     record: lua_parser::BattleRecord,
     achievements_count: usize,
+    achievements_done: std::collections::HashMap<String, i64>,
     plain_counts: std::collections::HashMap<String, i64>,
     special_copies: Vec<lua_parser::SpecialCopy>,
     wanted: Vec<String>,
+    market: Vec<lua_parser::MarketEvent>,
     for_trade_ids: Vec<i64>,
+    half_grades: bool,
+    season: Option<String>,
     seal: Option<String>,
     integrity: SnapshotIntegrity,
     synced_at: String,
@@ -177,6 +232,8 @@ struct AddonVersionResponse {
     version: String,
     #[serde(default)]
     download_url: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 async fn fetch_latest_addon_info(
@@ -207,7 +264,13 @@ async fn check_and_maybe_update_addon(
         )
     };
 
-    let client = reqwest::Client::new();
+    if !trusted_portal(&portal_url) {
+        return Err("Use the official Tavern portal.".into());
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
     let info = match fetch_latest_addon_info(&client, &portal_url).await {
         Ok(i) => i,
         Err(e) => {
@@ -239,7 +302,7 @@ async fn check_and_maybe_update_addon(
 
     if install_if_newer && is_newer {
         if let (Some(dir), Some(dl_url)) = (addon_dir.as_deref(), info.download_url.as_deref()) {
-            match addon_updater::download_and_install_addon(&client, &portal_url, dir, dl_url).await {
+            match addon_updater::download_and_install_addon(&portal_url, dir, dl_url, info.sha256.as_deref()).await {
                 Ok(new_ver) => {
                     let mut s = shared_arc.lock().unwrap();
                     let label = new_ver.clone().unwrap_or_else(|| info.version.clone());
@@ -371,6 +434,7 @@ async fn run_sync(shared_arc: SharedState, manual: bool) -> AppStatus {
         sync_token=Some(token);
     }
     let handle=account_id(sync_token.as_deref().unwrap());
+    shared_arc.lock().unwrap().status.tcg_level = Some(parsed.tcg_level);
     let slab_count = parsed.special_copies.len();
     let wanted_count = parsed.wanted.len();
     let addon_integrity_hash = addon_path
@@ -386,10 +450,14 @@ async fn run_sync(shared_arc: SharedState, manual: bool) -> AppStatus {
         dust: parsed.dust,
         record: parsed.record,
         achievements_count: parsed.achievements_count,
+        achievements_done: parsed.achievements_done,
         plain_counts: parsed.plain_counts,
         special_copies: parsed.special_copies,
         wanted: parsed.wanted,
+        market: parsed.market,
         for_trade_ids: Vec::new(),
+        half_grades: true,
+        season: parsed.season,
         seal: parsed.seal,
         integrity: SnapshotIntegrity {
             save_tampered: parsed.save_tampered,
@@ -437,7 +505,7 @@ async fn run_sync(shared_arc: SharedState, manual: bool) -> AppStatus {
                 .is_some_and(|cur| addon_updater::is_newer_version(cur, &info.version));
             if is_newer {
                 if let Some(dl_url) = info.download_url.as_deref() {
-                    match addon_updater::download_and_install_addon(&client, &portal_url, dir, dl_url).await {
+                    match addon_updater::download_and_install_addon(&portal_url, dir, dl_url, info.sha256.as_deref()).await {
                         Ok(new_ver) => {
                             installed_new_ver = new_ver.or_else(|| Some(info.version.clone()));
                         }
@@ -527,6 +595,7 @@ fn detect_paths(state: State<'_, SharedState>) -> AppStatus {
     s.addon_dir = addon.clone();
     s.status.saved_vars_path = sv.as_ref().map(|p| p.display().to_string());
     s.status.addon_path = addon.as_ref().map(|p| p.display().to_string());
+    s.status.tcg_level = sv.as_deref().and_then(read_level);
     s.status.addon_version = addon.as_deref().and_then(read_toc_version);
     s.status.state = if s.saved_vars.is_some() { "paused".into() } else { "needs_path".into() };
     push_log(&mut s, "Re-scanned WoW installation folders.");
@@ -546,6 +615,31 @@ fn set_preferences(
     s.status.notify_alerts = notify_alerts;
     s.persist();
     s.status.clone()
+}
+
+#[tauri::command]
+fn set_auto_update_app(state: State<'_, SharedState>, enabled: bool) -> AppStatus {
+    let mut s = state.lock().unwrap();
+    s.status.auto_update_app = enabled;
+    s.persist();
+    s.status.clone()
+}
+
+#[tauri::command]
+fn set_start_with_windows(state: State<'_, SharedState>, enabled: bool) -> Result<AppStatus, String> {
+    apply_start_with_windows(enabled)?;
+    let mut s = state.lock().unwrap();
+    s.status.start_with_windows = enabled;
+    s.persist();
+    push_log(
+        &mut s,
+        if enabled {
+            "Enabled Start with Windows."
+        } else {
+            "Disabled Start with Windows."
+        },
+    );
+    Ok(s.status.clone())
 }
 
 #[tauri::command]
@@ -693,11 +787,14 @@ pub fn run() {
             app_version: env!("CARGO_PKG_VERSION").into(),
             latest_app_version: None,
             last_synced_at: None,
+            tcg_level: sv.as_deref().and_then(read_level),
             slab_count: 0,
             wanted_count: 0,
             auto_sync_on_reload: cfg.auto_sync_on_reload,
             auto_update_addon: cfg.auto_update_addon,
             notify_alerts: cfg.notify_alerts,
+            start_with_windows: cfg.start_with_windows,
+            auto_update_app: cfg.auto_update_app,
             portal_url: cfg.portal_url.clone(),
             sync_token_set,
             in_duel_queue: false,
@@ -721,6 +818,12 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(shared)
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
+        })
         .setup(move |app| {
             let show_item = MenuItem::with_id(app, "show", "Open Companion", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -729,6 +832,20 @@ pub fn run() {
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
                 .menu(&menu)
+                .on_tray_icon_event(|tray, event| {
+                    if let tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(w) = tray.app_handle().get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                })
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(w) = app.get_webview_window("main") {
@@ -766,11 +883,23 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let auto_state = startup_state.clone();
             tauri::async_runtime::spawn(async move {
-                let auto_update = auto_state.lock().unwrap().status.auto_update_addon;
-                if auto_update {
-                    let _ = check_and_maybe_update_addon(&auto_state, true).await;
+                // Brief settle, then auto-sync on launch
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let auto_sync = auto_state.lock().unwrap().status.auto_sync_on_reload;
+                if auto_sync {
+                    let _ = run_sync(auto_state.clone(), false).await;
                 }
-                let _ = check_and_maybe_update_app(&app_handle, &auto_state, false).await;
+                loop {
+                    let (auto_update_addon, auto_update_app) = {
+                        let s = auto_state.lock().unwrap();
+                        (s.status.auto_update_addon, s.status.auto_update_app)
+                    };
+                    if auto_update_addon {
+                        let _ = check_and_maybe_update_addon(&auto_state, true).await;
+                    }
+                    let _ = check_and_maybe_update_app(&app_handle, &auto_state, auto_update_app).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(900)).await;
+                }
             });
 
             Ok(())
@@ -779,6 +908,8 @@ pub fn run() {
             get_status,
             detect_paths,
             set_preferences,
+            set_start_with_windows,
+            set_auto_update_app,
             set_connection,
             check_addon_update,
             install_addon_update,
@@ -796,6 +927,42 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "isolated production smoke; requires MNM_QA_CONFIG and isolated APPDATA"]
+    fn native_first_sync_live_qa() {
+        let root=PathBuf::from(std::env::var("MNM_QA_CONFIG").expect("isolated QA only"));
+        assert!(config_path().starts_with(&root));
+        fs::create_dir_all(&root).unwrap();
+        let fixture=root.join("fake-PackTCG.lua");
+        let sample=|n|format!(r#"PackTCGDB = {{ ["tcgLevel"] = 5, ["collection"] = {{ ["plain"] = {{ ["ELW-001"] = {n} }}, ["special"] = {{ [42] = {{ ["card"] = "ELW-001", ["grade"] = 10, ["company"] = "gilded" }} }} }} }}"#);
+        fs::write(&fixture,sample(2)).unwrap();
+        let status=AppStatus {
+          discord_handle:"Temporary native QA".into(),state:"paused".into(),saved_vars_path:Some(fixture.display().to_string()),addon_path:None,addon_version:None,latest_addon_version:None,addon_download_url:None,app_version:"0.1.2".into(),latest_app_version:None,last_synced_at:None,tcg_level:None,slab_count:0,wanted_count:0,auto_sync_on_reload:true,auto_update_addon:false,notify_alerts:false,start_with_windows:false,auto_update_app:true,portal_url:"https://dabfellow.party/mnm".into(),sync_token_set:false,in_duel_queue:false,duel_format:"standard".into(),logs:vec![]
+        };
+        let shared=Arc::new(Mutex::new(Shared{status,saved_vars:Some(fixture.clone()),addon_dir:None,sync_token:None}));
+        tauri::async_runtime::block_on(async {
+          let before=run_sync(shared.clone(),false).await;
+          assert!(!before.sync_token_set);
+          let first=run_sync(shared.clone(),true).await;
+          let token=shared.lock().unwrap().sync_token.clone().unwrap_or_else(||panic!("key not generated: {:?}",first.logs));
+          let handle=account_id(&token);
+          let client=reqwest::Client::new();
+          fs::write(&fixture,sample(4)).unwrap();
+          let second=run_sync(shared.clone(),false).await;
+          let same=load_config_from(&config_path()).sync_token.as_deref()==Some(&token);
+          let collection=client.get(format!("https://dabfellow.party/mnm/api/collections/{handle}")).send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+          let cleanup=client.delete("https://dabfellow.party/mnm/api/account").query(&[("handle",&handle)]).bearer_auth(&token).send().await.unwrap();
+          let _=fs::remove_file(config_path());let _=fs::remove_file(&fixture);
+          assert!(cleanup.status().is_success(),"temporary account cleanup failed");
+          assert_eq!(first.state,"synced", "{:?}",first.logs);
+          assert_eq!(second.state,"synced", "{:?}",second.logs);
+          assert_ne!(first.last_synced_at.as_deref(),Some("just now"),"native response did not deserialize");
+          assert!(same);
+          assert_eq!(collection["plainCounts"]["ELW-001"].as_i64(),Some(4));
+          assert_eq!(collection["specialCopies"].as_array().unwrap().len(),1);
+          println!("Native Companion first sync, persisted key, re-sync, and cleanup verified.");
+        });
+    }
     #[test]
     fn account_keys_are_unique_and_stable() {
         let a=new_token().unwrap();let b=new_token().unwrap();assert!(valid_token(&a));assert_ne!(a,b);assert_ne!(account_id(&a),account_id(&b));assert_eq!(account_id(&a),account_id(&a));assert_eq!(account_id(&"a".repeat(64)),"collector-ffe054fe7ae0cb6dc65c3af9b61d52");
@@ -821,6 +988,8 @@ mod tests {
             auto_sync_on_reload: false,
             auto_update_addon: true,
             notify_alerts: false,
+            start_with_windows: false,
+            auto_update_app: true,
         };
         save_config_to(&path, &cfg);
         let loaded = load_config_from(&path);

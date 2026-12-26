@@ -1,6 +1,6 @@
 [package]
 name = "murlocs-and-mana-companion"
-version = "0.1.2"
+version = "0.1.10"
 description = "Tray-first companion transmitter for Murlocs & Mana (PackTCG)"
 edition = "2021"
 

@@ -47,6 +47,16 @@ pub struct CompanionSyncPayload {
     pub matchmaking_queue: Vec<MatchmakingQueueEntry>,
     #[serde(default)]
     pub trust: Option<TrustStatus>,
+    #[serde(default)]
+    pub market: Option<MarketPrices>,
+}
+
+/// Every sharing player's slab prices: percent of the usual price, by card. Cards at 100 are left out.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MarketPrices {
+    pub day: i64,
+    pub players: i64,
+    pub cards: HashMap<String, i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -60,7 +70,7 @@ pub struct PopCount {
 pub struct WantedMatch {
     pub card_id: String,
     pub seller: String,
-    pub grade: Option<i64>,
+    pub grade: Option<f64>,
     pub variant: Option<String>,
 }
 
@@ -122,7 +132,16 @@ pub fn detect_wow_paths() -> (Option<PathBuf>, Option<PathBuf>) {
 }
 
 fn lua_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 pub fn write_companion_sync_lua(addon_dir: &Path, payload: &CompanionSyncPayload) -> Result<PathBuf, String> {
@@ -223,8 +242,64 @@ pub fn write_companion_sync_lua(addon_dir: &Path, payload: &CompanionSyncPayload
         ));
     }
     out.push_str("\t},\n");
+
+    if let Some(m) = &payload.market {
+        out.push_str(&format!("\tmarket = {{\n\t\tday = {},\n\t\tplayers = {},\n\t\tcards = {{\n", m.day, m.players));
+        let mut cards: Vec<(&String, &i64)> = m.cards.iter().collect();
+        cards.sort();
+        for (id, percent) in cards {
+            out.push_str(&format!("\t\t\t[\"{}\"] = {},\n", lua_escape(id), percent));
+        }
+        out.push_str("\t\t},\n\t},\n");
+    }
     out.push_str("}\n");
 
     fs::write(&out_path, out).map_err(|e| e.to_string())?;
     Ok(out_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_grades_reach_the_addon_file() {
+        let dir = std::env::temp_dir().join("packtcg_half_grade_test");
+        fs::create_dir_all(&dir).unwrap();
+        let payload: CompanionSyncPayload = serde_json::from_str(
+            r#"{"version":1,"syncedAt":"now","popReport":{"ELW-001:plain:gilded:9.5":{"count":2,"higher":1}},
+            "wantedMatches":[{"cardId":"ELW-001","seller":"A","grade":9.5},{"cardId":"ELW-002","seller":"B","grade":10}],"peddler":[]}"#,
+        )
+        .unwrap();
+        let out = fs::read_to_string(write_companion_sync_lua(&dir, &payload).unwrap()).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(out.contains("grade = 9.5,"), "{out}");
+        assert!(out.contains("grade = 10,"), "{out}");
+        assert!(out.contains("ELW-001:plain:gilded:9.5"), "{out}");
+    }
+
+    #[test]
+    fn market_prices_reach_the_addon_file() {
+        let dir = std::env::temp_dir().join("packtcg_market_test");
+        fs::create_dir_all(&dir).unwrap();
+        let payload: CompanionSyncPayload = serde_json::from_str(
+            r#"{"version":1,"syncedAt":"now","popReport":{},"wantedMatches":[],"peddler":[],
+            "market":{"day":20833,"players":12,"cards":{"ELW-002":120,"ELW-001":85}}}"#,
+        )
+        .unwrap();
+        let out = fs::read_to_string(write_companion_sync_lua(&dir, &payload).unwrap()).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            out.contains("\tmarket = {\n\t\tday = 20833,\n\t\tplayers = 12,\n\t\tcards = {\n\t\t\t[\"ELW-001\"] = 85,\n\t\t\t[\"ELW-002\"] = 120,\n\t\t},\n\t},\n}\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn lua_escape_strips_control_chars_and_escapes_quotes() {
+        assert_eq!(
+            lua_escape("ab\\c\"d\ne\rf\0g\th"),
+            "ab\\\\c\\\"defgh"
+        );
+    }
 }
