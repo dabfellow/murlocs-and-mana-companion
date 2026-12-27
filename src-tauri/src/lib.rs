@@ -168,6 +168,7 @@ struct Shared {
     saved_vars: Option<PathBuf>,
     addon_dir: Option<PathBuf>,
     sync_token: Option<String>,
+    last_sync_payload: Option<wow_paths::CompanionSyncPayload>,
 }
 
 impl Shared {
@@ -217,6 +218,7 @@ struct SnapshotUpload {
     plain_counts: std::collections::HashMap<String, i64>,
     special_copies: Vec<lua_parser::SpecialCopy>,
     wanted: Vec<String>,
+    claimed_promo_ids: Vec<String>,
     market: Vec<lua_parser::MarketEvent>,
     for_trade_ids: Vec<i64>,
     half_grades: bool,
@@ -454,6 +456,7 @@ async fn run_sync(shared_arc: SharedState, manual: bool) -> AppStatus {
         plain_counts: parsed.plain_counts,
         special_copies: parsed.special_copies,
         wanted: parsed.wanted,
+        claimed_promo_ids: parsed.claimed_promo_ids,
         market: parsed.market,
         for_trade_ids: Vec::new(),
         half_grades: true,
@@ -543,6 +546,7 @@ async fn run_sync(shared_arc: SharedState, manual: bool) -> AppStatus {
     }
     match outcome {
         SyncOutcome::Ok(Some(sync_back)) => {
+            s.last_sync_payload = Some(sync_back.clone());
             if let Some(dir) = &addon_path {
                 match wow_paths::write_companion_sync_lua(dir, &sync_back) {
                     Ok(_) => push_log(&mut s, "Updated PackTCG/Data/CompanionSync.lua"),
@@ -751,6 +755,100 @@ async fn toggle_duel_queue(
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromoRedeemApiResponse {
+    claim: wow_paths::PromoClaim,
+    #[serde(default)]
+    promo_claims: Vec<wow_paths::PromoClaim>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedeemPromoResult {
+    pub claim: wow_paths::PromoClaim,
+    pub pending_count: usize,
+    pub wrote_sync_file: bool,
+}
+
+#[tauri::command]
+async fn redeem_promo(state: State<'_, SharedState>, code: String) -> Result<RedeemPromoResult, String> {
+    let trimmed = code.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Enter a promo code first.".into());
+    }
+    let (handle, portal_url, sync_token, player) = {
+        let s = state.lock().unwrap();
+        let token = s
+            .sync_token
+            .clone()
+            .filter(|t| valid_token(t))
+            .ok_or_else(|| "Click Link & Sync first.".to_string())?;
+        let player = s
+            .saved_vars
+            .as_deref()
+            .and_then(wow_paths::player_key)
+            .ok_or_else(|| "Click Rescan to find your WoW folder first.".to_string())?;
+        (account_id(&token), s.status.portal_url.clone(), token, player)
+    };
+    if !trusted_portal(&portal_url) {
+        return Err("Use the official Tavern portal.".into());
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = format!("{}/api/promo/redeem", portal_url.trim_end_matches('/'));
+    let resp = client
+        .post(&url)
+        .bearer_auth(&sync_token)
+        .json(&serde_json::json!({ "handle": handle, "code": trimmed, "player": player }))
+        .send()
+        .await
+        .map_err(|e| format!("Portal offline ({e})"))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        let msg = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| format!("Portal returned HTTP {}", status.as_u16()));
+        return Err(msg);
+    }
+    let api: PromoRedeemApiResponse =
+        serde_json::from_str(&text).map_err(|e| format!("Invalid promo response: {e}"))?;
+    let pending_count = api.promo_claims.len();
+
+    let mut s = state.lock().unwrap();
+    let wrote_sync_file = if let Some(dir) = s.addon_dir.clone() {
+        let result = if let Some(payload) = s.last_sync_payload.as_mut() {
+            payload.promo_claims = api.promo_claims.clone();
+            wow_paths::write_companion_sync_lua(&dir, payload)
+        } else {
+            wow_paths::update_companion_sync_promo_claims(&dir, &api.promo_claims)
+        };
+        match result {
+            Ok(_) => {
+                push_log(&mut s, "Redeemed promo code (type /reload in WoW to claim).");
+                true
+            }
+            Err(e) => {
+                push_log(&mut s, format!("Promo saved online, but write failed: {e}"));
+                false
+            }
+        }
+    } else {
+        push_log(&mut s, "Redeemed promo code. Link PackTCG folder to deliver.");
+        false
+    };
+
+    Ok(RedeemPromoResult {
+        claim: api.claim,
+        pending_count,
+        wrote_sync_file,
+    })
+}
+
 #[tauri::command]
 async fn open_portal(app: AppHandle,state: State<'_, SharedState>) -> Result<(),String> {
     let (url,token)={let s=state.lock().unwrap();(s.status.portal_url.clone(),s.sync_token.clone())};
@@ -808,6 +906,7 @@ pub fn run() {
         saved_vars: sv.clone(),
         addon_dir: addon,
         sync_token: cfg.sync_token,
+        last_sync_payload: None,
     }));
 
     let watcher_state = shared.clone();
@@ -916,6 +1015,7 @@ pub fn run() {
             check_app_update,
             install_app_update,
             toggle_duel_queue,
+            redeem_promo,
             sync_now,
             open_portal
         ])
@@ -939,7 +1039,7 @@ mod tests {
         let status=AppStatus {
           discord_handle:"Temporary native QA".into(),state:"paused".into(),saved_vars_path:Some(fixture.display().to_string()),addon_path:None,addon_version:None,latest_addon_version:None,addon_download_url:None,app_version:"0.1.2".into(),latest_app_version:None,last_synced_at:None,tcg_level:None,slab_count:0,wanted_count:0,auto_sync_on_reload:true,auto_update_addon:false,notify_alerts:false,start_with_windows:false,auto_update_app:true,portal_url:"https://dabfellow.party/mnm".into(),sync_token_set:false,in_duel_queue:false,duel_format:"standard".into(),logs:vec![]
         };
-        let shared=Arc::new(Mutex::new(Shared{status,saved_vars:Some(fixture.clone()),addon_dir:None,sync_token:None}));
+        let shared=Arc::new(Mutex::new(Shared{status,saved_vars:Some(fixture.clone()),addon_dir:None,sync_token:None,last_sync_payload:None}));
         tauri::async_runtime::block_on(async {
           let before=run_sync(shared.clone(),false).await;
           assert!(!before.sync_token_set);

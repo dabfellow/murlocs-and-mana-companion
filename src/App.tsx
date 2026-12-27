@@ -35,8 +35,8 @@ const DEFAULT_STATUS: AppStatus = {
   portalUrl: "https://dabfellow.party/mnm",
 };
 
-/** The same moment as Season.LAUNCH in the addon. */
-const LAUNCH = Date.UTC(2027, 0, 1);
+/** Midnight US Eastern, the same moment as Season.LAUNCH in the addon. */
+const LAUNCH = Date.UTC(2027, 0, 1, 5);
 
 const PILL: Record<AppStatus["state"], { label: string; bg: string; fg: string; dot: string }> = {
   synced: { label: "Synced", bg: "#173c22", fg: "#86efac", dot: "#4ade80" },
@@ -98,6 +98,37 @@ function formatLastSynced(value: string | null, tick: number): string {
   return `Last synced ${days}d ago`;
 }
 
+interface PromoReward {
+  coins?: number;
+  dust?: number;
+  xp?: number;
+  packs?: Array<[string, number]>;
+  cards?: string[];
+  sleeve?: string;
+}
+
+interface RedeemPromoResult {
+  claim: { id: string; reward: PromoReward; redeemedAt: string };
+  pendingCount: number;
+  wroteSyncFile: boolean;
+}
+
+function summarizeReward(reward: PromoReward): string {
+  const parts: string[] = [];
+  if (reward.coins) parts.push(`${reward.coins} coins`);
+  if (reward.dust) parts.push(`${reward.dust} Dust`);
+  if (reward.xp) parts.push(`${reward.xp} XP`);
+  // The app has no list of pack, card or card back names; the game says exactly what arrived.
+  const tickets = (reward.packs ?? []).reduce((sum, [id, n]) => sum + (id === "ticket" ? n : 0), 0);
+  const packs = (reward.packs ?? []).reduce((sum, [id, n]) => sum + (id === "ticket" ? 0 : n), 0);
+  if (packs) parts.push(packs === 1 ? "a pack" : `${packs} packs`);
+  if (tickets) parts.push(tickets === 1 ? "a Golden Ticket" : `${tickets} Golden Tickets`);
+  const cards = reward.cards?.length ?? 0;
+  if (cards) parts.push(cards === 1 ? "a card" : `${cards} cards`);
+  if (reward.sleeve) parts.push("a card back");
+  return parts.length > 0 ? parts.join(", ") : "your reward";
+}
+
 export default function App() {
   const [status, setStatus] = useState<AppStatus>(DEFAULT_STATUS);
   const [busy, setBusy] = useState(false);
@@ -106,6 +137,9 @@ export default function App() {
   const [updatingApp, setUpdatingApp] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [handleInput, setHandleInput] = useState(DEFAULT_STATUS.discordHandle);
+  const [promoCode, setPromoCode] = useState("");
+  const [redeemingPromo, setRedeemingPromo] = useState(false);
+  const [promoMsg, setPromoMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [connError, setConnError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
 
@@ -189,6 +223,32 @@ export default function App() {
       setConnError(typeof e === "string" ? e : "Sync failed");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const redeemPromo = async () => {
+    const trimmed = promoCode.trim();
+    if (!trimmed) {
+      setPromoMsg({ ok: false, text: "Enter a promo code first." });
+      return;
+    }
+    setRedeemingPromo(true);
+    setPromoMsg(null);
+    try {
+      const res = await invoke<RedeemPromoResult>("redeem_promo", { code: trimmed });
+      const summary = summarizeReward(res.claim.reward);
+      setPromoCode("");
+      setPromoMsg({
+        ok: true,
+        text: res.wroteSyncFile
+          ? `Code accepted! Type /reload in WoW to get ${summary}.`
+          : "Code accepted! Click Rescan to find your WoW folder, then Sync Now.",
+      });
+      refresh();
+    } catch (e) {
+      setPromoMsg({ ok: false, text: typeof e === "string" ? e : "Could not redeem code." });
+    } finally {
+      setRedeemingPromo(false);
     }
   };
 
@@ -412,6 +472,34 @@ export default function App() {
                 <div className="switch-knob" />
               </div>
             </div>
+          </section>
+
+          {/* Redeem Promo Code */}
+          <section className="card-box promo-box">
+            <div className="card-label">Redeem Promo Code</div>
+            <div className="promo-row">
+              <input
+                className="text-input promo-input"
+                value={promoCode}
+                onChange={(e) => setPromoCode(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !redeemingPromo) redeemPromo();
+                }}
+                placeholder={status.syncTokenSet ? "Enter code" : "Link & Sync first"}
+                maxLength={64}
+                disabled={redeemingPromo}
+              />
+              <button
+                onClick={redeemPromo}
+                disabled={redeemingPromo}
+                className="mini-btn accent promo-btn"
+              >
+                {redeemingPromo ? "…" : "Redeem"}
+              </button>
+            </div>
+            {promoMsg && (
+              <div className={promoMsg.ok ? "promo-ok" : "err-text"}>{promoMsg.text}</div>
+            )}
           </section>
 
           {connError && <div className="err-text">{connError}</div>}

@@ -40,6 +40,7 @@ pub struct ParsedSavedVars {
     pub plain_counts: HashMap<String, i64>,
     pub special_copies: Vec<SpecialCopy>,
     pub wanted: Vec<String>,
+    pub claimed_promo_ids: Vec<String>,
     pub market: Vec<MarketEvent>,
     /// "live" once 1.0 has started this save afresh; missing on a beta collection.
     pub season: Option<String>,
@@ -328,6 +329,21 @@ pub fn parse_pack_tcg_db(contents: &str) -> Result<ParsedSavedVars, String> {
         wanted.sort();
     }
 
+    let mut claimed_promo_ids = Vec::new();
+    if let Some(claimed) = obj
+        .get("promo")
+        .and_then(|v| v.get("claimed"))
+        .and_then(|v| v.as_object())
+    {
+        for (k, v) in claimed {
+            if !v.is_null() && v.as_bool() != Some(false) {
+                claimed_promo_ids.push(k.clone());
+            }
+        }
+        claimed_promo_ids.sort();
+        claimed_promo_ids.truncate(500);
+    }
+
     // The addon marks what other players did with h = true; they report those themselves
     let mut by_day: HashMap<(String, String, i64), i64> = HashMap::new();
     if let Some(log) = obj.get("market").and_then(|v| v.get("log")).and_then(|v| v.as_object()) {
@@ -360,6 +376,7 @@ pub fn parse_pack_tcg_db(contents: &str) -> Result<ParsedSavedVars, String> {
         plain_counts,
         special_copies,
         wanted,
+        claimed_promo_ids,
         market,
         season,
         seal,
@@ -383,6 +400,7 @@ PackTCGDB = {
   ["record"] = { ["wins"] = 9, ["losses"] = 3, ["draws"] = 1 },
   ["achievements"] = { ["done"] = { ["black_star"] = 1766000000 }, ["stats"] = { ["packs"] = 3 } },
   ["wanted"] = { ["SECRET-01"] = true, ["MC-045"] = true },
+  ["promo"] = { ["claimed"] = { ["claim-b"] = 1798900002, ["claim-a"] = 1798900001 } },
   ["market"] = {
     ["log"] = {
       { ["c"] = "ELW-001", ["t"] = 1800000000, ["k"] = "s" }, -- [1]
@@ -417,6 +435,7 @@ PackTCGDB = {
         assert_eq!(grade_of(42), Some(10.0));
         assert_eq!(grade_of(43), Some(9.5));
         assert_eq!(parsed.wanted, vec!["MC-045", "SECRET-01"]);
+        assert_eq!(parsed.claimed_promo_ids, vec!["claim-a", "claim-b"]);
         assert_eq!(
             parsed.market,
             vec![("MC-045".into(), "t".into(), 20834, 1), ("ELW-001".into(), "s".into(), 20833, 2)]
