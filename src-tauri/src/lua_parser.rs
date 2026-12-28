@@ -269,12 +269,6 @@ pub fn parse_pack_tcg_db(contents: &str) -> Result<ParsedSavedVars, String> {
         record.draws = get_i64(rec, "draws", 0);
     }
 
-    let achievements_count = obj
-        .get("achievements")
-        .and_then(|v| v.as_object())
-        .map(|m| m.len())
-        .unwrap_or(0);
-
     // Every earned achievement and when, so the website can show the badges
     let mut achievements_done = HashMap::new();
     if let Some(done) = obj
@@ -286,6 +280,14 @@ pub fn parse_pack_tcg_db(contents: &str) -> Result<ParsedSavedVars, String> {
             achievements_done.insert(id.clone(), at.as_i64().unwrap_or(0));
         }
     }
+
+    // Older saves lack the profile total. Count earned IDs, never stats or claims.
+    let achievements_count = obj
+        .get("achievementsCount")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n <= achievements_done.len())
+        .unwrap_or(achievements_done.len());
 
     let mut plain_counts = HashMap::new();
     let mut special_copies = Vec::new();
@@ -389,6 +391,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn counts_only_earned_achievements_and_respects_retired_ids() {
+        for (fields, expected) in [
+            (r#"["coins"] = 12"#, 0),
+            (r#"["achievements"] = { ["stats"] = {}, ["claimed"] = {}, ["done"] = {} }"#, 0),
+            (r#"["achievements"] = { ["done"] = { ["a"] = 1, ["b"] = 2 } }"#, 2),
+            (r#"["achievementsCount"] = 0, ["achievements"] = { ["done"] = { ["old"] = 1 } }"#, 0),
+        ] {
+            let saved = format!("PackTCGDB = {{ {fields} }}");
+            assert_eq!(parse_pack_tcg_db(&saved).unwrap().achievements_count, expected);
+        }
+    }
+
+    #[test]
     fn parses_sample_pack_tcg_db() {
         let sample = r#"
 PackTCGDB = {
@@ -428,6 +443,7 @@ PackTCGDB = {
         assert_eq!(parse_pack_tcg_db(&live).unwrap().season.as_deref(), Some("live"));
         assert_eq!(parsed.record.wins, 9);
         assert_eq!(parsed.achievements_done.len(), 1);
+        assert_eq!(parsed.achievements_count, 1);
         assert_eq!(parsed.achievements_done.get("black_star"), Some(&1766000000));
         assert_eq!(parsed.plain_counts.get("ELW-001"), Some(&2));
         assert_eq!(parsed.special_copies.len(), 2);

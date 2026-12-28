@@ -80,6 +80,13 @@ fn apply_start_with_windows(_enabled: bool) -> Result<(), String> {
 fn valid_token(t: &str) -> bool { t.len()==64 && t.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) }
 fn account_id(t: &str) -> String { use sha2::{Digest,Sha256}; let h=format!("{:x}",Sha256::digest(t.as_bytes())); format!("collector-{}",&h[..30]) }
 fn new_token() -> Result<String,String> { let mut bytes=[0u8;32]; getrandom::getrandom(&mut bytes).map_err(|_|"Unable to generate secure account key.".to_string())?; Ok(bytes.iter().map(|b|format!("{:02x}",b)).collect()) }
+/// The trust verdict worth telling the player. The website puts "client_report_unverified" on every collection
+/// it is sent, so on its own it says nothing about this save.
+fn shown_trust(status: &str, flags: &[String]) -> (String, Vec<String>) {
+    let real: Vec<String> = flags.iter().filter(|f| *f != "client_report_unverified").cloned().collect();
+    let status = if real.is_empty() && !flags.is_empty() { "verified" } else { status };
+    (status.to_string(), real)
+}
 fn trusted_portal(url:&str)->bool { url.trim_end_matches('/')=="https://dabfellow.party/mnm" || (cfg!(debug_assertions) && url.trim_end_matches('/')=="http://127.0.0.1:4179/mnm") }
 fn config_path() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
@@ -160,6 +167,8 @@ pub struct AppStatus {
     pub sync_token_set: bool,
     pub in_duel_queue: bool,
     pub duel_format: String,
+    pub trust_status: Option<String>,
+    pub trust_flags: Vec<String>,
     pub logs: Vec<String>,
 }
 
@@ -554,11 +563,14 @@ async fn run_sync(shared_arc: SharedState, manual: bool) -> AppStatus {
                 }
             }
             if let Some(trust) = &sync_back.trust {
-                if trust.status == "flagged" {
-                    let reasons = if trust.flags.is_empty() {
+                let (status, flags) = shown_trust(&trust.status, &trust.flags);
+                s.status.trust_status = Some(status.clone());
+                s.status.trust_flags = flags.clone();
+                if status == "flagged" {
+                    let reasons = if flags.is_empty() {
                         "unspecified".to_string()
                     } else {
-                        trust.flags.join(", ")
+                        flags.join(", ")
                     };
                     push_log(&mut s, format!("Trust check: flagged ({reasons})"));
                 } else {
@@ -897,6 +909,8 @@ pub fn run() {
             sync_token_set,
             in_duel_queue: false,
             duel_format: "standard".into(),
+            trust_status: None,
+            trust_flags: vec![],
             logs: vec![if sv.is_some() {
                 "Detected SavedVariables\\PackTCG.lua".into()
             } else {
@@ -1028,6 +1042,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_label_every_collection_gets_is_not_shown_to_the_player() {
+        let flags = |f: &[&str]| f.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(shown_trust("flagged", &flags(&["client_report_unverified"])), ("verified".into(), vec![]));
+        let both = flags(&["client_report_unverified", "save_tampered"]);
+        assert_eq!(shown_trust("flagged", &both), ("flagged".into(), flags(&["save_tampered"])));
+        assert_eq!(shown_trust("flagged", &[]), ("flagged".into(), vec![]));
+        assert_eq!(shown_trust("verified", &[]), ("verified".into(), vec![]));
+    }
+
+    #[test]
     #[ignore = "isolated production smoke; requires MNM_QA_CONFIG and isolated APPDATA"]
     fn native_first_sync_live_qa() {
         let root=PathBuf::from(std::env::var("MNM_QA_CONFIG").expect("isolated QA only"));
@@ -1037,7 +1061,7 @@ mod tests {
         let sample=|n|format!(r#"PackTCGDB = {{ ["tcgLevel"] = 5, ["collection"] = {{ ["plain"] = {{ ["ELW-001"] = {n} }}, ["special"] = {{ [42] = {{ ["card"] = "ELW-001", ["grade"] = 10, ["company"] = "gilded" }} }} }} }}"#);
         fs::write(&fixture,sample(2)).unwrap();
         let status=AppStatus {
-          discord_handle:"Temporary native QA".into(),state:"paused".into(),saved_vars_path:Some(fixture.display().to_string()),addon_path:None,addon_version:None,latest_addon_version:None,addon_download_url:None,app_version:"0.1.2".into(),latest_app_version:None,last_synced_at:None,tcg_level:None,slab_count:0,wanted_count:0,auto_sync_on_reload:true,auto_update_addon:false,notify_alerts:false,start_with_windows:false,auto_update_app:true,portal_url:"https://dabfellow.party/mnm".into(),sync_token_set:false,in_duel_queue:false,duel_format:"standard".into(),logs:vec![]
+          discord_handle:"Temporary native QA".into(),state:"paused".into(),saved_vars_path:Some(fixture.display().to_string()),addon_path:None,addon_version:None,latest_addon_version:None,addon_download_url:None,app_version:"0.1.2".into(),latest_app_version:None,last_synced_at:None,tcg_level:None,slab_count:0,wanted_count:0,auto_sync_on_reload:true,auto_update_addon:false,notify_alerts:false,start_with_windows:false,auto_update_app:true,portal_url:"https://dabfellow.party/mnm".into(),sync_token_set:false,in_duel_queue:false,duel_format:"standard".into(),trust_status:None,trust_flags:vec![],logs:vec![]
         };
         let shared=Arc::new(Mutex::new(Shared{status,saved_vars:Some(fixture.clone()),addon_dir:None,sync_token:None,last_sync_payload:None}));
         tauri::async_runtime::block_on(async {

@@ -495,7 +495,7 @@ mod tests {
                 coins: Some(500),
                 dust: Some(25),
                 xp: Some(300),
-                packs: vec![("wild".into(), 3), ("ticket".into(), 1)],
+                packs: vec![("wildcard:rare".into(), 12), ("ticket".into(), 1)],
                 cards: vec!["ELW-001".into(), "MC-001:golden".into()],
                 sleeve: Some("ach:beta".into()),
             },
@@ -509,7 +509,7 @@ mod tests {
         let updated = fs::read_to_string(update_companion_sync_promo_claims(&dir, &[claim.clone()]).unwrap()).unwrap();
         assert!(updated.contains("id = \"claim-123\","), "{updated}");
         assert!(updated.contains("coins = 500,"), "{updated}");
-        assert!(updated.contains("packs = { { \"wild\", 3 }, { \"ticket\", 1 } },"), "{updated}");
+        assert!(updated.contains("packs = { { \"wildcard:rare\", 12 }, { \"ticket\", 1 } },"), "{updated}");
         assert!(updated.contains("xp = 300,"), "{updated}");
         assert!(updated.contains("cards = { \"ELW-001\", \"MC-001:golden\" },"), "{updated}");
         assert!(updated.contains("sleeve = \"ach:beta\","), "{updated}");

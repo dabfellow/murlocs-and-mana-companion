@@ -19,6 +19,8 @@ interface AppStatus {
   autoUpdateApp: boolean;
   portalUrl: string;
   syncTokenSet?: boolean;
+  trustStatus?: "verified" | "flagged" | null;
+  trustFlags?: string[];
 }
 
 const DEFAULT_STATUS: AppStatus = {
@@ -100,7 +102,6 @@ function formatLastSynced(value: string | null, tick: number): string {
 
 interface PromoReward {
   coins?: number;
-  dust?: number;
   xp?: number;
   packs?: Array<[string, number]>;
   cards?: string[];
@@ -116,11 +117,16 @@ interface RedeemPromoResult {
 function summarizeReward(reward: PromoReward): string {
   const parts: string[] = [];
   if (reward.coins) parts.push(`${reward.coins} coins`);
-  if (reward.dust) parts.push(`${reward.dust} Dust`);
   if (reward.xp) parts.push(`${reward.xp} XP`);
   // The app has no list of pack, card or card back names; the game says exactly what arrived.
-  const tickets = (reward.packs ?? []).reduce((sum, [id, n]) => sum + (id === "ticket" ? n : 0), 0);
-  const packs = (reward.packs ?? []).reduce((sum, [id, n]) => sum + (id === "ticket" ? 0 : n), 0);
+  let tickets = 0;
+  let packs = 0;
+  for (const [id, n] of reward.packs ?? []) {
+    const rarity = /^wildcard:(.)(.*)$/.exec(id); // "wildcard:rare" is a trade-up wildcard, not a pack
+    if (rarity) parts.push(`${n} ${rarity[1].toUpperCase()}${rarity[2]} Wildcard${n === 1 ? "" : "s"}`);
+    else if (id === "ticket") tickets += n;
+    else packs += n;
+  }
   if (packs) parts.push(packs === 1 ? "a pack" : `${packs} packs`);
   if (tickets) parts.push(tickets === 1 ? "a Golden Ticket" : `${tickets} Golden Tickets`);
   const cards = reward.cards?.length ?? 0;
@@ -407,6 +413,12 @@ export default function App() {
             </button>
           )}
 
+          {status.trustStatus === "flagged" && (
+            <div className="err-text" title={status.trustFlags?.join(", ")}>
+              Online features paused: {status.trustFlags?.length ? status.trustFlags.join(", ") : "save flagged"}
+            </div>
+          )}
+
           {connError && <div className="err-text">{connError}</div>}
 
           <div className="btn-row">
@@ -501,6 +513,12 @@ export default function App() {
               <div className={promoMsg.ok ? "promo-ok" : "err-text"}>{promoMsg.text}</div>
             )}
           </section>
+
+          {status.trustStatus === "flagged" && (
+            <div className="err-text" title={status.trustFlags?.join(", ")}>
+              Online features paused: {status.trustFlags?.length ? status.trustFlags.join(", ") : "save flagged"}
+            </div>
+          )}
 
           {connError && <div className="err-text">{connError}</div>}
         </main>
